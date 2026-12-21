@@ -5,9 +5,10 @@ import { writeFileSync, mkdirSync, existsSync, copyFileSync, rmSync } from 'node
 import { join, extname, basename, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { parsePptx } from './pptx.js';
+import { parsePptx, normalizeFont, isGoogleFont } from './pptx.js';
 import type { ImpShape } from './pptx.js';
-import { emit } from './emit.js';
+import { emit, type FontFiles } from './emit.js';
+import { isSafeSystemFont } from '../compiler/tokens.js';
 import { getRasterizer, type RasterItem } from './raster-extension.js';
 
 export type Fidelity = 'reconstruct' | 'hybrid' | 'exact-raster';
@@ -24,6 +25,71 @@ export interface ImportOptions {
    *  in its editor but not in a slideshow or a PDF, so a finished deck would gain text the
    *  original never shows. */
   placeholders?: boolean;
+  /** Look up brand fonts that are neither Google nor stock system fonts in the Fontsource
+   *  catalogue of open-licence fonts, and load them from its CDN (provider `file`). Default on;
+   *  `SLAIDE_FONT_LOOKUP=0` turns it off. */
+  fontLookup?: boolean;
+}
+
+/** Open-licence brand fonts (e.g. Clear Sans) from Fontsource: TTF files for the weights the
+ *  deck uses. A family Fontsource does not carry, or any network failure, is skipped. */
+export async function lookupOpenFonts(families: { family: string; weights: Set<number> }[], timeoutMs = 4000): Promise<FontFiles> {
+  const out: FontFiles = {};
+  await Promise.all(
+    families.slice(0, 6).map(async ({ family, weights }) => {
+      const id = family.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      if (!id) return;
+      try {
+        const ctl = new AbortController();
+        const t = setTimeout(() => ctl.abort(), timeoutMs);
+        const r = await fetch(`https://api.fontsource.org/v1/fonts/${id}`, { signal: ctl.signal });
+        clearTimeout(t);
+        if (!r.ok) return;
+        const j = (await r.json()) as {
+          family?: string;
+          defSubset?: string;
+          weights?: number[];
+          variants?: Record<string, Record<string, Record<string, { url?: { ttf?: string } }>>>;
+        };
+        if ((j.family ?? '').toLowerCase() !== family.toLowerCase() || !j.variants) return;
+        const have = (j.weights ?? []).filter((w) => j.variants![String(w)]);
+        if (!have.length) return;
+        const near = (w: number) => have.reduce((a, b) => (Math.abs(b - w) < Math.abs(a - w) ? b : a));
+        const want = new Set([...weights, 400, 700].map(near));
+        const subset = j.defSubset ?? 'latin';
+        const files: FontFiles[string] = [];
+        for (const w of [...want].sort((a, b) => a - b)) {
+          for (const style of ['normal', 'italic']) {
+            if (style === 'italic' && w !== 400) continue;
+            const src = j.variants[String(w)]?.[style]?.[subset]?.url?.ttf;
+            if (src) files.push({ src, weight: w, ...(style === 'italic' ? { style } : {}) });
+          }
+        }
+        if (files.some((f) => !f.style)) out[family.toLowerCase()] = files;
+      } catch {
+        /* offline or not found: the font stays a system font with an upload hint */
+      }
+    }),
+  );
+  return out;
+}
+
+/** Brand / text families of a parsed deck that the web cannot load as Google or system fonts. */
+function unloadableFamilies(ir: Awaited<ReturnType<typeof parsePptx>>): { family: string; weights: Set<number> }[] {
+  const map = new Map<string, Set<number>>();
+  const add = (f: string | undefined, w?: number) => {
+    if (!f) return;
+    const n = normalizeFont(f);
+    if (isGoogleFont(n.family) || isSafeSystemFont(n.family)) return;
+    const set = map.get(n.family) ?? new Set<number>();
+    set.add(w ?? n.weight ?? 400);
+    map.set(n.family, set);
+  };
+  add(ir.brand?.headingFont ?? ir.theme.fontMajor);
+  add(ir.brand?.bodyFont ?? ir.theme.fontMinor);
+  for (const sl of ir.slides) for (const sh of sl.shapes) for (const p of sh.paras ?? []) for (const r of p.runs) add(r.font, r.weight ?? (r.bold ? 700 : undefined));
+  for (const L of ir.layouts ?? []) for (const p of L.placeholders) add(p.font, p.weight);
+  return [...map.entries()].map(([family, weights]) => ({ family, weights }));
 }
 
 export interface ImportResult {
@@ -44,28 +110,35 @@ export interface ImportResult {
   /** The same text written to `import-report.md` inside outDir — returned directly so a caller
    *  that deletes outDir after the call (e.g. a stateless HTTP import endpoint) doesn't lose it. */
   report: string;
+  /** Brand fonts (master display/body) the web can't load — upload their TTF/OTF files to the
+   *  theme (font provider `file`). `embedded` = the PPTX carries them, but only in a
+   *  compressed subset format browsers can't use. */
+  fontsToUpload: { family: string; embedded: boolean }[];
 }
 
 async function importPptxFile(path: string, outDir: string, opts: ImportOptions): Promise<ImportResult> {
-  const ir = await parsePptx(path, { placeholders: opts.placeholders });
-  const assetsDir = join(outDir, 'assets');
-  mkdirSync(outDir, { recursive: true });
-  mkdirSync(assetsDir, { recursive: true });
-
   // High-fidelity rasterization is a Slaide Pro capability: the OSS build registers no
   // rasterizer, so hybrid/exact-raster degrade to reconstruct (with a clear reason).
   const rz = getRasterizer();
   const ppt = rz?.available() ?? false;
   let fidelity: Fidelity = opts.fidelity ?? (ppt ? 'hybrid' : 'reconstruct');
+  const fallback: string[] = [];
   if (fidelity === 'hybrid' || fidelity === 'exact-raster') {
     if (!rz) {
-      ir.warnings.push(`Fidelity "${fidelity}" (high-fidelity import) requires Slaide Pro; falling back to "reconstruct".`);
+      fallback.push(`Fidelity "${fidelity}" (high-fidelity import) requires Slaide Pro; falling back to "reconstruct".`);
       fidelity = 'reconstruct';
     } else if (!ppt) {
-      ir.warnings.push(`Fidelity "${fidelity}" needs PowerPoint (Windows); falling back to "reconstruct".`);
+      fallback.push(`Fidelity "${fidelity}" needs PowerPoint (Windows); falling back to "reconstruct".`);
       fidelity = 'reconstruct';
     }
   }
+  // Reconstruct has no rasterizer: draw freeforms/connectors as SVG and walk complex groups,
+  // instead of raster requests that would end up as gaps.
+  const ir = await parsePptx(path, { placeholders: opts.placeholders, vector: fidelity === 'reconstruct' });
+  ir.warnings.unshift(...fallback);
+  const assetsDir = join(outDir, 'assets');
+  mkdirSync(outDir, { recursive: true });
+  mkdirSync(assetsDir, { recursive: true });
 
   if (fidelity === 'exact-raster') {
     // Each slide becomes a single pixel-perfect PNG exported from PowerPoint.
@@ -115,10 +188,16 @@ async function importPptxFile(path: string, outDir: string, opts: ImportOptions)
 
   const deckPath = join(outDir, 'deck.slaide');
   const masterPath = join(outDir, 'master.slaide.yaml');
+  let fontsToUpload: ImportResult['fontsToUpload'] = [];
+  const lookup = opts.fontLookup ?? process.env.SLAIDE_FONT_LOOKUP !== '0';
+  const fontFiles = lookup ? await lookupOpenFonts(unloadableFamilies(ir)) : {};
   const writeAll = () => {
-    const { master, deck } = emit(ir);
+    const { master, deck, files, fontsToUpload: up } = emit(ir, fontFiles);
+    const emb = new Set((ir.embeddedFonts ?? []).map((f) => normalizeFont(f).family.toLowerCase()));
+    fontsToUpload = up.map((family) => ({ family, embedded: emb.has(family.toLowerCase()) }));
     writeFileSync(masterPath, master, 'utf8');
     writeFileSync(deckPath, deck, 'utf8');
+    for (const f of files) writeFileSync(join(assetsDir, f.name), f.data);
   };
   writeAll();
   for (const a of ir.assets) writeFileSync(join(assetsDir, a.name), a.data);
@@ -157,6 +236,10 @@ async function importPptxFile(path: string, outDir: string, opts: ImportOptions)
     }
   }
 
+  for (const f of fontsToUpload)
+    ir.warnings.push(
+      `Brand font "${f.family}" can't be loaded on the web${f.embedded ? ' (the PPTX embeds it only as a compressed subset browsers cannot use)' : ''}: upload its TTF/OTF files to the theme.`,
+    );
   const report = writeReport(outDir, ir, fidelity, rasterizedSlides);
   const assetManifest = [
     ...ir.assets.map((a) => ({ name: a.name, placed: a.placed, reason: a.placed ? undefined : a.reason, bytes: a.data.length })),
@@ -164,7 +247,7 @@ async function importPptxFile(path: string, outDir: string, opts: ImportOptions)
   ];
   return {
     outDir, deckPath, masterPath, slides: ir.slides.length, assets: ir.assets.length, fidelity,
-    warnings: ir.warnings, assetManifest, report,
+    warnings: ir.warnings, assetManifest, report, fontsToUpload,
   };
 }
 

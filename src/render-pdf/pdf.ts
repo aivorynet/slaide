@@ -34,10 +34,11 @@ export async function renderPdfFromHtml(
   // Use a pooled browser when one is injected (engine-service) — and never close it then;
   // otherwise launch a throwaway one for this single export (CLI path), unchanged.
   const browser = injected ?? (await chromium.launch());
+  let page: import('playwright').Page | undefined;
   try {
     // Match the viewport to the canvas so layout-measured content (e.g. charts sizing to
     // their slot) is measured at the real design size, not the default 1280×720.
-    const page = await browser.newPage(
+    page = await browser.newPage(
       canvas ? { viewport: { width: canvas.width, height: canvas.height } } : {},
     );
     await page.setContent(html, { waitUntil: 'networkidle' });
@@ -76,6 +77,7 @@ export async function renderPdfFromHtml(
     });
     return out;
   } finally {
+    await page?.close().catch(() => {}); // pooled browser: see render-png/shoot.ts shootHtml
     if (!injected) await browser.close();
   }
 }

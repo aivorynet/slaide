@@ -1,6 +1,6 @@
 [package]
 name = "slaide-view"
-version = "1.2.11"
+version = "1.3.0"
 edition = "2021"
 description = "Native viewer/launcher for .slaide presentations"
 

@@ -31,8 +31,28 @@ pub fn register() -> std::io::Result<()> {
     let (cmd, _) = classes.create_subkey("Slaide.Deck\\shell\\open\\command")?;
     cmd.set_value("", &format!("\"{exe}\" \"%1\""))?;
 
+    // "Open with → Slaide" for .pptx / .key. The Applications key only lists this exe as a
+    // candidate; it never touches the .pptx / .key keys, so PowerPoint stays the default.
+    if let Some(app) = app_key_name() {
+        let (a, _) = classes.create_subkey(&app)?;
+        a.set_value("FriendlyAppName", &"Slaide")?;
+        let (types, _) = classes.create_subkey(format!("{app}\\SupportedTypes"))?;
+        for t in [".slaide", ".slaidec", ".pptx", ".key"] {
+            types.set_value(t, &"")?;
+        }
+        let (acmd, _) = classes.create_subkey(format!("{app}\\shell\\open\\command"))?;
+        acmd.set_value("", &format!("\"{exe}\" \"%1\""))?;
+    }
+
     notify_shell();
     Ok(())
+}
+
+/// `Applications\<exe file name>` — Windows keys "Open with" entries by the exe's file name.
+#[cfg(windows)]
+fn app_key_name() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("Applications\\{}", exe.file_name()?.to_str()?))
 }
 
 #[cfg(windows)]
@@ -44,6 +64,9 @@ pub fn unregister() -> std::io::Result<()> {
         let _ = classes.delete_subkey_all("Slaide.Deck");
         let _ = classes.delete_subkey_all(".slaide");
         let _ = classes.delete_subkey_all(".slaidec");
+        if let Some(app) = app_key_name() {
+            let _ = classes.delete_subkey_all(app);
+        }
     }
     notify_shell();
     Ok(())

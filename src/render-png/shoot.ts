@@ -72,8 +72,9 @@ export async function shootHtml(html: string, ir: DeckIR, opts: ShootOptions = {
 
   const { chromium } = await loadPlaywright();
   const browser = opts.browser ?? (await chromium.launch());
+  let page: import('playwright').Page | undefined;
   try {
-    const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: scale });
+    page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: scale });
     let doc = html;
     if (opts.hideChrome) {
       doc = doc.replace(
@@ -112,6 +113,10 @@ export async function shootHtml(html: string, ir: DeckIR, opts: ShootOptions = {
     }
     return paths;
   } finally {
+    // A pooled browser outlives this call: an unclosed page keeps its context, decoded images
+    // and running runtime alive. Prod engine 2026-10-07: leaked pages filled the pod until it
+    // stopped answering and every editor got "session create failed: 502".
+    await page?.close().catch(() => {});
     if (!opts.browser) await browser.close();
   }
 }

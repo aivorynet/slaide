@@ -43,8 +43,9 @@ export async function montageDeck(
 
   const { chromium } = await loadPlaywright();
   const browser = opts.browser ?? (await chromium.launch());
+  let page: import('playwright').Page | undefined;
   try {
-    const page = await browser.newPage({ viewport: { width: ir.canvas.width, height: ir.canvas.height }, deviceScaleFactor: 1 });
+    page = await browser.newPage({ viewport: { width: ir.canvas.width, height: ir.canvas.height }, deviceScaleFactor: 1 });
     const doc = html.replace(
       '</head>',
       '<style>.sl-counter,.sl-progress,.sl-notes,.sl-help,.sl-present-toggle{display:none !important;}</style></head>',
@@ -96,6 +97,7 @@ export async function montageDeck(
     const rows = Math.ceil(shots.length / cols);
     return { out, slides: shots.length, width: cols * tileW + (cols + 1) * gap, height: rows * tileH + (rows + 1) * gap };
   } finally {
+    await page?.close().catch(() => {}); // pooled browser: see shoot.ts shootHtml
     if (!opts.browser) await browser.close();
   }
 }

@@ -7,8 +7,9 @@
 // itself (chicken-and-egg). `slaide auth login` additionally swaps the OSS engine for the Pro
 // superset (same public download the viewer does on Sign-in); a license gates editing at runtime.
 // Editing/Pro source never ships here — only public, signed binaries are pulled. No new deps.
-import { existsSync, mkdirSync, writeFileSync, rmSync, chmodSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { gunzipSync } from 'node:zlib';
@@ -229,8 +230,30 @@ export async function ensureProEngine(opts: EnsureOptions = {}): Promise<void> {
 /** Launch the native viewer (installing it first if needed). Detaches so the CLI returns. */
 export async function launchApp(deck: string | undefined, opts: EnsureOptions = {}): Promise<void> {
   const viewer = await ensureInstalled(opts);
+  linkCli();
   const child = spawn(viewer, deck ? [deck] : [], { detached: true, stdio: 'ignore' });
   child.unref();
+}
+
+/**
+ * Write `<bin>/slaide.js`, a one-line shim to THIS npm install's CLI. The viewer looks for it next
+ * to the engine to open .pptx/.key (`slaide import`) and to export PowerPoint/Keynote, also when
+ * it starts from a file double-click without `slaide app`. Best effort: a failure only disables those.
+ */
+export function linkCli(): void {
+  const cli = fileURLToPath(new URL('../../bin/slaide.js', import.meta.url));
+  if (!existsSync(cli)) return;
+  // Valid as CommonJS and as ESM: a dynamic import of the real CLI (file:// URL for Windows paths).
+  const shim =
+    '// Written by `slaide app`: points the desktop viewer at the npm-installed slaide CLI.\n' +
+    `import(${JSON.stringify(pathToFileURL(cli).href)}).catch((e) => { console.error(e); process.exit(1); });\n`;
+  try {
+    const target = join(binDir(), 'slaide.js');
+    if (existsSync(target) && readFileSync(target, 'utf8') === shim) return;
+    writeFileSync(target, shim);
+  } catch {
+    /* read-only bin dir: the viewer then reports that import needs the CLI */
+  }
 }
 
 /** Run the engine's `auth` flow (login/logout/status), upgrading to the Pro engine first. */
@@ -246,5 +269,5 @@ export async function runAuth(sub: string, opts: EnsureOptions = {}): Promise<nu
 export function uninstall(): void {
   const p = detectPlatform();
   spawnSync(viewerExe(p), ['--unregister'], { stdio: 'ignore' });
-  for (const exe of [viewerExe(p), engineExe(p), cliExe(p)]) rmSync(exe, { force: true });
+  for (const exe of [viewerExe(p), engineExe(p), cliExe(p), join(binDir(), 'slaide.js')]) rmSync(exe, { force: true });
 }

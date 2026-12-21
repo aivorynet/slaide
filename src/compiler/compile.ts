@@ -331,7 +331,7 @@ export function compile(parsed: ParsedDeck, master: Master): DeckIR {
   for (const name of Object.keys(master.variants ?? {}))
     variantCache[name] = resolveVariant(master, name, warnings);
   const typeTokens = resolveTypeScale(master.typeScale);
-  const { tokens: fontTokens, imports: fontImports } = resolveFonts(master.fonts as any, warnings);
+  const { tokens: fontTokens, imports: fontImports, faceCss: fontCss, files: fontFiles } = resolveFonts(master.fonts as any, warnings);
   const gradientTokens: Record<string, string> = {};
   for (const [k, v] of Object.entries(master.gradients ?? {})) gradientTokens[`--gradient-${k}`] = v;
   const tokens: Record<string, string> = {
@@ -541,6 +541,7 @@ export function compile(parsed: ParsedDeck, master: Master): DeckIR {
     slides.push({
       index: i,
       layout: layoutName,
+      ...(layoutDef.label ? { layoutLabel: layoutDef.label } : {}),
       transition,
       background,
       bgName: bgName ?? null,
@@ -583,6 +584,7 @@ export function compile(parsed: ParsedDeck, master: Master): DeckIR {
     fontImports,
     transitions,
     animCss: fixUnknownVars(animCss),
+    ...(fontCss ? { fontCss, fontFiles } : {}),
     ui,
     slides,
     warnings,

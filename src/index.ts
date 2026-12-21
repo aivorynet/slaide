@@ -137,6 +137,10 @@ const MIME: Record<string, string> = {
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
   '.webp': 'image/webp',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
   '.mp4': 'video/mp4',
   '.webm': 'video/webm',
   '.mov': 'video/quartz-movie', // browsers map .mov; data-uri playback varies
@@ -221,11 +225,12 @@ export function inlineAssets(html: string, dirs: string[]): string {
 export function renderDeckHtml(source: string, deckDir: string, opts: RenderOptions & { inline?: boolean } = {}): {
   html: string;
   ir: DeckIR;
+  masterDir: string;
 } {
   const { ir, masterDir } = compileSource(source, deckDir);
   let html = renderHtml(ir, opts);
   if (opts.inline !== false) html = inlineAssets(html, [deckDir, masterDir]);
-  return { html, ir };
+  return { html, ir, masterDir };
 }
 
 export function renderFileHtml(deckPath: string, opts: RenderOptions & { inline?: boolean } = {}): {

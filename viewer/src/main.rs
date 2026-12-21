@@ -40,6 +40,8 @@ mod upgrade;
 enum UserEvent {
     OpenDialog,
     OpenPath(PathBuf),
+    // A .pptx/.key import (worker thread) failed: show the reason.
+    ImportFailed(String),
     Reload,
     ExportHtmlDialog,
     ExportHtmlTo(PathBuf),
@@ -59,6 +61,8 @@ enum UserEvent {
     PresentOn(usize), // present fullscreen on a specific display index (opens a second "audience" window)
     // The deck runtime reports a slide move (cur.step) so it can be mirrored onto the audience window.
     Nav(String),
+    // A nav key pressed while the audience window has focus: replay it on the main window.
+    AudienceKey(String),
     // Blank the audience (projector) screen black/white ("b"/"w") or restore ("") — driven from the main.
     Blank(String),
     // Editing (functional only with the licensed Pro engine, which honors `--editable`
@@ -260,7 +264,7 @@ fn run(args: Vec<String>) -> Result<()> {
     // Deck path from argv (file association passes it as %1), else an Open dialog.
     let mut deck: Option<PathBuf> = args.iter().skip(1).find(|a| !a.starts_with("--")).map(PathBuf::from);
     if deck.is_none() {
-        deck = rfd::FileDialog::new().add_filter("slaide", &["slaide", "slaidec"]).pick_file();
+        deck = rfd::FileDialog::new().add_filter("Presentation", OPEN_EXTS).pick_file();
     }
     let mut deck = match deck {
         Some(d) => d,
@@ -274,7 +278,20 @@ fn run(args: Vec<String>) -> Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let (html, meta) = render(&engine, &deck, false, true).unwrap_or_else(|e| (error_page(&e.to_string()), Meta::default()));
+    // A .pptx/.key opens through `slaide import`: show a wait page now, import on a worker thread
+    // once that page has loaded, then open the imported deck (UserEvent::OpenPath).
+    // An earlier import of the same file opens at once, with no wait page.
+    if is_importable(&deck) {
+        if let Some(cached) = cached_import(&deck) {
+            deck = cached;
+        }
+    }
+    let import_src = if is_importable(&deck) { Some(deck.clone()) } else { None };
+    let (html, meta) = if import_src.is_some() {
+        (import_wait_page(&deck), Meta::default())
+    } else {
+        render(&engine, &deck, false, true).unwrap_or_else(|e| (error_page(&e.to_string()), Meta::default()))
+    };
     let title = window_title(&meta, &deck);
 
     let window = WindowBuilder::new()
@@ -295,7 +312,7 @@ fn run(args: Vec<String>) -> Result<()> {
     // NOT file://. wry's WebView2 IPC handler builds an http::Uri from the document URL
     // and unwraps it — a file:// URL fails that parse and panics on every IPC message.
     // A custom protocol also sidesteps the ~2 MB NavigateToString limit.
-    let state = Arc::new(Mutex::new(if present { html } else { inject_toolbar(&html, meta.editable, meta.license.as_ref(), &monitor_names, chat.as_ref()) }));
+    let state = Arc::new(Mutex::new(if present || import_src.is_some() { html } else { inject_toolbar(&html, meta.editable, meta.license.as_ref(), &monitor_names, chat.as_ref()) }));
     // When set, the protocol serves this (toolbar-free, print-mode) HTML instead of
     // `state` — used transiently while exporting a PDF, then cleared.
     let serve_override: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -307,15 +324,16 @@ fn run(args: Vec<String>) -> Result<()> {
     let proto_override = serve_override.clone();
     let ipc_proxy = proxy.clone();
     let load_proxy = proxy.clone();
+    let import_start: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(import_src.clone()));
+    let import_engine = engine.clone();
+    let import_proxy = proxy.clone();
     let load_pending = pending_pdf.clone();
     // Deck directory, so the protocol can serve deck-relative assets. Without this a freshly-inserted
     // image (background-image: url('assets/foo.png')) requested every path back as the deck HTML, so
     // nothing rendered. Existing images render because the engine inlines them at render time.
-    let proto_deck_dir: std::path::PathBuf = if deck.is_dir() {
-        deck.to_path_buf()
-    } else {
-        deck.parent().map(|p| p.to_path_buf()).unwrap_or_default()
-    };
+    // Shared, so it follows the deck when File → Open (or an import) switches decks.
+    let deck_dir: Arc<Mutex<PathBuf>> = Arc::new(Mutex::new(deck_dir_of(&deck)));
+    let proto_deck_dir = deck_dir.clone();
     let webview = WebViewBuilder::new()
         .with_custom_protocol("slaide".to_string(), move |_id, req| {
             // Any non-root path is a deck-relative asset request → serve the file from disk so inserted
@@ -324,7 +342,8 @@ fn run(args: Vec<String>) -> Result<()> {
             if path != "/" && !path.is_empty() {
                 let rel = pct_decode(path.trim_start_matches('/'));
                 if !rel.is_empty() && !rel.contains("..") {
-                    if let Ok(bytes) = std::fs::read(proto_deck_dir.join(&rel)) {
+                    let dir = proto_deck_dir.lock().map(|d| d.clone()).unwrap_or_default();
+                    if let Ok(bytes) = std::fs::read(dir.join(&rel)) {
                         return Response::builder()
                             .header("Content-Type", content_type_for(&rel))
                             .header("Cache-Control", "no-store")
@@ -356,6 +375,13 @@ fn run(args: Vec<String>) -> Result<()> {
         // with no developer mode. Build locally with `cargo build` (debug) to diagnose editor JS.
         .with_devtools(cfg!(debug_assertions))
         .with_on_page_load_handler(move |event, _url| {
+            // Start a startup import only once the wait page has loaded: a reload that races the
+            // first navigation leaves the window blank.
+            if matches!(event, PageLoadEvent::Finished) {
+                if let Some(src) = import_start.lock().ok().and_then(|mut p| p.take()) {
+                    spawn_import(&import_engine, src, import_proxy.clone());
+                }
+            }
             // Once the swapped-in print document has loaded, kick off PrintToPdf.
             if matches!(event, PageLoadEvent::Finished)
                 && load_pending.lock().map(|p| p.is_some()).unwrap_or(false)
@@ -419,14 +445,39 @@ fn run(args: Vec<String>) -> Result<()> {
                 UserEvent::OpenDialog => {
                     let px = dialog_proxy.clone();
                     std::thread::spawn(move || {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("slaide", &["slaide", "slaidec"]).pick_file() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Presentation", OPEN_EXTS).pick_file() {
                             let _ = px.send_event(UserEvent::OpenPath(p));
                         }
                     });
                 }
+                // An earlier import of the same file: open its deck directly (no wait page, no
+                // second reload racing the first).
+                UserEvent::OpenPath(p) if is_importable(&p) && cached_import(&p).is_some() => {
+                    if let Some(cached) = cached_import(&p) {
+                        let _ = dialog_proxy.send_event(UserEvent::OpenPath(cached));
+                    }
+                }
+                UserEvent::OpenPath(p) if is_importable(&p) => {
+                    window.set_title(&format!("Importing {}…", p.file_name().and_then(|s| s.to_str()).unwrap_or("")));
+                    if let Ok(mut s) = state.lock() {
+                        *s = import_wait_page(&p);
+                    }
+                    let _ = webview.reload();
+                    spawn_import(&engine, p, dialog_proxy.clone());
+                }
                 UserEvent::OpenPath(p) => {
                     deck = p;
+                    if let Ok(mut d) = deck_dir.lock() {
+                        *d = deck_dir_of(&deck);
+                    }
                     reload(&engine, &deck, &webview, &window, &state, present, &mut serve_proc);
+                }
+                UserEvent::ImportFailed(e) => {
+                    window.set_title("Import failed");
+                    if let Ok(mut s) = state.lock() {
+                        *s = notice_page("Could not open this presentation", &e, "Close this window and open another file. For Keynote, export to .pptx in Keynote first.");
+                    }
+                    let _ = webview.reload();
                 }
                 UserEvent::Reload => reload(&engine, &deck, &webview, &window, &state, present, &mut serve_proc),
                 UserEvent::ExportHtmlDialog => {
@@ -592,10 +643,15 @@ fn run(args: Vec<String>) -> Result<()> {
                                         .unwrap()
                                 })
                                 .with_url(&url)
+                                .with_focused(false)
                                 .with_ipc_handler(move |req| {
+                                    let b = req.body().as_str();
                                     // Esc on the projector → stop (close the audience window).
-                                    if req.body().as_str() == "present" {
+                                    if b == "present" {
                                         let _ = ipc.send_event(UserEvent::TogglePresent);
+                                    } else if let Some(k) = b.strip_prefix("key:") {
+                                        // Arrows etc. pressed on the projector → drive the main window.
+                                        let _ = ipc.send_event(UserEvent::AudienceKey(k.to_string()));
                                     }
                                 })
                                 .build(&aud_win)
@@ -604,6 +660,10 @@ fn run(args: Vec<String>) -> Result<()> {
                                     audience = Some((aud_win, wv));
                                     presenting = true;
                                     let _ = webview.evaluate_script("window.__slvHasAudience=true;window.__slvAudienceOn&&window.__slvAudienceOn(true);");
+                                    // A new fullscreen window takes OS focus on Windows; give it back so the
+                                    // presenter's arrows keep driving the deck (PowerPoint parity).
+                                    window.set_focus();
+                                    let _ = webview.focus();
                                 }
                                 Err(e) => msg("Presenter view failed", &e.to_string()),
                             }
@@ -620,6 +680,21 @@ fn run(args: Vec<String>) -> Result<()> {
                     if let Some((_, av)) = &audience {
                         let _ = av.evaluate_script(&format!(
                             "window.slaide&&window.slaide.__applyRemote&&window.slaide.__applyRemote({c},{st});"
+                        ));
+                    }
+                }
+                // Replay a key from the audience window on the main window: one keymap, one source of
+                // truth for the slide position; the main's Nav relay then moves the audience.
+                UserEvent::AudienceKey(k) => {
+                    const NAV_KEYS: &[&str] = &[
+                        "ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown", " ", "Enter", "PageDown", "PageUp",
+                        "Backspace", "Home", "End", "b", "B", "w", "W",
+                    ];
+                    if NAV_KEYS.contains(&k.as_str()) {
+                        let key = serde_json::to_string(&k).unwrap_or_else(|_| "\"\"".to_string());
+                        // Dispatch on body (an Element), so listeners that read e.target.closest keep working.
+                        let _ = webview.evaluate_script(&format!(
+                            "(document.body||document).dispatchEvent(new KeyboardEvent('keydown',{{key:{key},bubbles:true,cancelable:true}}));"
                         ));
                     }
                 }
@@ -750,6 +825,9 @@ fn reload(engine: &Path, deck: &Path, webview: &wry::WebView, window: &tao::wind
 }
 
 fn window_title(meta: &Meta, deck: &Path) -> String {
+    if let Some(name) = imported_name(deck) {
+        return name; // an imported .pptx/.key: show its own file name, not "Imported deck"
+    }
     meta.title
         .clone()
         .unwrap_or_else(|| deck.file_name().and_then(|s| s.to_str()).unwrap_or("slaide").to_string())
@@ -1226,15 +1304,142 @@ fn export_pdf(webview: &wry::WebView, _path: &Path, _w: f64, _h: f64) -> Result<
 }
 
 fn error_page(err: &str) -> String {
+    notice_page("Could not render this deck", err, "Fix the .slaide file and press Reload.")
+}
+
+fn notice_page(heading: &str, body: &str, hint: &str) -> String {
     const LOGO: &str = include_str!("../assets/slaide-logo.svg");
     format!(
         "<!doctype html><meta charset=utf-8><body style=\"font:15px/1.6 system-ui;background:#11131c;color:#e6e9f2;padding:6vw\">\
          <div style=\"width:150px;height:42px;margin:0 0 26px\">{logo}</div>\
-         <h2 style=\"color:#ff6b6b\">Could not render this deck</h2><pre style=\"white-space:pre-wrap;color:#c7ccda\">{msg}</pre>\
-         <p style=\"opacity:.6\">Fix the .slaide file and press Reload.</p></body>",
+         <h2 style=\"color:#ff6b6b\">{heading}</h2><pre style=\"white-space:pre-wrap;color:#c7ccda\">{msg}</pre>\
+         <p style=\"opacity:.6\">{hint}</p></body>",
         logo = LOGO,
-        msg = html_escape(err)
+        heading = html_escape(heading),
+        msg = html_escape(body),
+        hint = html_escape(hint)
     )
+}
+
+/// File types the Open dialog offers: native decks plus imports.
+const OPEN_EXTS: &[&str] = &["slaide", "slaidec", "pptx", "key"];
+
+/// PowerPoint / Keynote files open through `slaide import`.
+fn is_importable(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("pptx") | Some("key")
+    )
+}
+
+fn import_wait_page(src: &Path) -> String {
+    const LOGO: &str = include_str!("../assets/slaide-logo.svg");
+    let name = src.file_name().and_then(|s| s.to_str()).unwrap_or("presentation");
+    format!(
+        "<!doctype html><meta charset=utf-8><body style=\"font:15px/1.6 system-ui;background:#11131c;color:#e6e9f2;padding:6vw\">\
+         <div style=\"width:150px;height:42px;margin:0 0 26px\">{LOGO}</div>\
+         <h2>Importing {}…</h2><p style=\"opacity:.6\">Slaide converts the file into a deck. This can take a few seconds.</p></body>",
+        html_escape(name)
+    )
+}
+
+/// Import on a worker thread; report back with OpenPath(deck) or ImportFailed(reason).
+fn spawn_import(engine: &Path, src: PathBuf, px: tao::event_loop::EventLoopProxy<UserEvent>) {
+    let engine = engine.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = px.send_event(match import_to_cache(&engine, &src) {
+            Ok(deck) => UserEvent::OpenPath(deck),
+            Err(e) => UserEvent::ImportFailed(e.to_string()),
+        });
+    });
+}
+
+/// `node <cli> import <src> --out <cache>/<stem>-<hash>` → the imported deck.slaide. The cache key
+/// covers path, size and mtime, so a re-open is instant and a changed file imports again.
+fn import_cache_dir(src: &Path) -> Result<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let md = std::fs::metadata(src).map_err(|e| anyhow!("{}: {e}", src.display()))?;
+    let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    md.len().hash(&mut h);
+    mtime.hash(&mut h);
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("deck");
+    Ok(import_root().join(format!("{stem}-{:016x}", h.finish())))
+}
+
+/// The deck from an earlier import of this exact file, if any.
+fn cached_import(src: &Path) -> Option<PathBuf> {
+    let deck = import_cache_dir(src).ok()?.join("deck.slaide");
+    deck.exists().then_some(deck)
+}
+
+fn import_to_cache(engine: &Path, src: &Path) -> Result<PathBuf> {
+    if let Some(deck) = cached_import(src) {
+        return Ok(deck);
+    }
+    let dir = import_cache_dir(src)?;
+    let deck = dir.join("deck.slaide");
+    let cli = find_cli(engine).ok_or_else(|| {
+        anyhow!("Opening PowerPoint or Keynote files needs Node and the slaide CLI.\nInstall: npm i -g @aivorynet/slaide, then start the viewer with `slaide app`.")
+    })?;
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cmd = Command::new("node");
+    cmd.arg(&cli).arg("import").arg(src).arg("--out").arg(&dir);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let res = cmd.output().map_err(|e| anyhow!("could not launch Node: {e}. Install Node to open PowerPoint/Keynote files."))?;
+    if !res.status.success() || !deck.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+        let out = if err.is_empty() { String::from_utf8_lossy(&res.stdout).trim().to_string() } else { err };
+        bail!("{}", strip_ansi(&out));
+    }
+    Ok(deck)
+}
+
+/// The folder deck-relative assets resolve against.
+fn deck_dir_of(deck: &Path) -> PathBuf {
+    if deck.is_dir() {
+        deck.to_path_buf()
+    } else {
+        deck.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+    }
+}
+
+fn import_root() -> PathBuf {
+    std::env::temp_dir().join("slaide-view").join("import")
+}
+
+/// `<import_root>/<stem>-<hash>/deck.slaide` → `<stem>`; None for any other deck.
+fn imported_name(deck: &Path) -> Option<String> {
+    let dir = deck.parent()?;
+    if dir.parent()? != import_root() {
+        return None;
+    }
+    dir.file_name()?.to_str()?.rsplit_once('-').map(|(stem, _)| stem.to_string())
+}
+
+/// Drop terminal colour codes (ESC [ … m) from CLI output before showing it in a page.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' && it.peek() == Some(&'[') {
+            for d in it.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn html_escape(s: &str) -> String {

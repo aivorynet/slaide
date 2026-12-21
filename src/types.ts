@@ -42,8 +42,12 @@ export interface ParsedDeck {
 
 export interface MasterFont {
   family: string;
-  provider?: 'google' | 'local' | 'system';
+  /** `file`: the font ships with the theme as uploaded files (see `files`). */
+  provider?: 'google' | 'local' | 'system' | 'file';
   weights?: number[];
+  /** provider `file`: one entry per face. `src` is a theme asset (`assets/brand-bold.ttf`) or URL.
+   *  TTF/OTF also embed into a .pptx export; WOFF/WOFF2 render on the web only. */
+  files?: { src: string; weight?: number; style?: 'normal' | 'italic' }[];
 }
 
 export interface TypeScale {
@@ -81,6 +85,9 @@ export interface SlotDef {
 }
 
 export interface LayoutDef {
+  /** Display name, e.g. the PowerPoint layout it was imported from ("Title and Content").
+   *  The .pptx export names its slide layout after it (else after the layout key). */
+  label?: string;
   /** grid-template-areas rows, each a quoted string of area names. */
   areas: string[];
   rows?: string;
@@ -200,6 +207,8 @@ export interface RegionIR {
 export interface SlideIR {
   index: number;
   layout: string;
+  /** The layout's display name (LayoutDef.label), when set. */
+  layoutLabel?: string;
   transition: string;
   background: BackgroundDef | null;
   /** master-defined names for this slide (for editor round-tripping; null when unset). */
@@ -236,6 +245,10 @@ export interface DeckIR {
   transitions: { default: string; duration: number };
   /** CSS for master-defined custom animations (appended to the deck stylesheet). */
   animCss: string;
+  /** @font-face rules for `file`-provider fonts (part of the deck stylesheet). */
+  fontCss?: string;
+  /** `file`-provider faces, for the .pptx font embedder. `src` as written in the master. */
+  fontFiles?: { family: string; weight: number; italic: boolean; src: string }[];
   /** Resolved interactive-UI toggles (web runtime only). */
   ui: { progress: boolean };
   slides: SlideIR[];

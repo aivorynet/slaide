@@ -9,7 +9,7 @@
 // an imported deck back to PowerPoint with its geometry intact. The result is fully
 // editable in PowerPoint (real text boxes, runs, pictures), not a flat raster.
 import { renderDeckHtml } from '../index.js';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { injectAnim, type SlideAnim } from './inject-anim.js';
 import { gradFillXml } from './gradient.js';
@@ -81,6 +81,7 @@ interface RegionItem {
   // img fields
   src?: string; fit?: string; cap?: string; data?: string; shot?: boolean; fx?: boolean;
   natW?: number; natH?: number; // intrinsic pixel size — drives the object-fit crop
+  clip?: { x: number; y: number; w: number; h: number }; // visible window of a cropped picture
   // text fields
   align?: string; lineSpacing?: number; lhPx?: number; oneLine?: boolean; textW?: number; vert?: 'vert' | 'vert270'; runs?: Run[];
 }
@@ -493,7 +494,20 @@ const EXTRACT = String.raw`
         if(ib.w>1 && ib.h>1 && im.src){
           var icap = String(capId++);
           im.setAttribute('data-sl-cap', icap);
-          items.push({ _k:'img', _o: _curDomIdx.get(im) || 0, x:ib.x, y:ib.y, w:ib.w, h:ib.h, src: im.src,
+          // A cropped picture (importer a:srcRect) is an oversized <img> inside an overflow:hidden
+          // wrapper: record the visible window so PowerPoint gets a real crop, not the whole image.
+          var iclip = null;
+          for (var anc = im.parentElement; anc && anc !== region.parentElement; anc = anc.parentElement) {
+            var acs = getComputedStyle(anc);
+            if (acs.overflowX !== 'visible' || acs.overflowY !== 'visible') {
+              var ab = box(anc);
+              var cx0 = Math.max(ab.x, ib.x), cy0 = Math.max(ab.y, ib.y);
+              var cx1 = Math.min(ab.x + ab.w, ib.x + ib.w), cy1 = Math.min(ab.y + ab.h, ib.y + ib.h);
+              if (cx1 > cx0 && cy1 > cy0 && (cx1 - cx0 < ib.w - 1 || cy1 - cy0 < ib.h - 1)) iclip = { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 };
+              break;
+            }
+          }
+          items.push({ _k:'img', _o: _curDomIdx.get(im) || 0, x:ib.x, y:ib.y, w:ib.w, h:ib.h, src: im.src, clip: iclip || undefined,
             // intrinsic size: without it 'cover'/'contain' have no aspect to crop against and
             // PowerPoint just stretches the bitmap into the box.
             natW: im.naturalWidth || undefined, natH: im.naturalHeight || undefined,
@@ -640,18 +654,19 @@ export async function exportPptx(
   injected?: import('playwright').Browser,
 ): Promise<string> {
   const source = readFileSync(deckPath, 'utf8');
-  const { html, ir } = renderDeckHtml(source, dirname(resolve(deckPath)), { mode: 'web', inline: true });
+  const { html, ir, masterDir } = renderDeckHtml(source, dirname(resolve(deckPath)), { mode: 'web', inline: true });
   const W = ir.canvas.width;
   const H = ir.canvas.height;
 
   const { chromium } = await loadPlaywright();
   const browser = injected ?? (await chromium.launch());
   let slidesData: SlideData[];
+  let page: import('playwright').Page | undefined;
   try {
     // 2x pixels: every screenshot (chart, inline svg, filtered image, raster background) is
     // placed at its CSS-px box, so the extra density is pure sharpness at 100% zoom and on a
     // 4K screen. getBoundingClientRect stays in CSS px, so measurement is unaffected.
-    const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 2 });
+    page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 2 });
     // Pin the stage at 1:1 (no fit-scaling) so getBoundingClientRect is in canvas px.
     const doc = html.replace(
       '</head>',
@@ -740,6 +755,7 @@ export async function exportPptx(
       slidesData.push(data);
     }
   } finally {
+    await page?.close().catch(() => {}); // pooled browser: see render-png/shoot.ts shootHtml
     if (!injected) await browser.close();
   }
 
@@ -769,8 +785,13 @@ export async function exportPptx(
   // one map per slide (see injectAnim).
   const slideFills: Record<string, string>[] = [];
 
+  // One PowerPoint slide layout per Slaide layout the deck uses, named after its label (an
+  // imported deck's original layout name) or key — instead of pptxgenjs's single DEFAULT.
+  const masterOf = (i: number) => ir.slides[i]?.layoutLabel ?? ir.slides[i]?.layout ?? 'Slide';
+  for (const name of new Set(slidesData.map((_, i) => masterOf(i)))) pptx.defineSlideMaster({ title: name });
+
   for (const [si, data] of slidesData.entries()) {
-    const slide = pptx.addSlide();
+    const slide = pptx.addSlide({ masterName: masterOf(si) });
     const fills: Record<string, string> = {};
     slideFills.push(fills);
     // Speaker notes round-trip: pptxgenjs writes ppt/notesSlides/* plus its notesMaster and
@@ -809,7 +830,12 @@ export async function exportPptx(
           // against sizing.w/h (= the box). Passing the box size for both made imgRatio ===
           // boxRatio, so the crop was always 0% and every 'cover' image came out stretched.
           const natRatio = im.natW && im.natH ? im.natH / im.natW : 0;
-          if (!im.shot && natRatio > 0 && (im.fit === 'cover' || im.fit === 'contain')) {
+          if (!im.shot && im.clip) {
+            // Cropped: place the visible window, crop the full-size image to it (a:srcRect).
+            imgOpts.x = inch(im.clip.x);
+            imgOpts.y = inch(im.clip.y);
+            imgOpts.sizing = { type: 'crop', x: inch(im.clip.x - im.x), y: inch(im.clip.y - im.y), w: inch(im.clip.w), h: inch(im.clip.h) };
+          } else if (!im.shot && natRatio > 0 && (im.fit === 'cover' || im.fit === 'contain')) {
             if (im.fit === 'cover') {
               imgOpts.h = inch(im.w) * natRatio; // any size with the source aspect; sizing wins on output
               imgOpts.sizing = { type: 'cover', w: inch(im.w), h: inch(im.h) };
@@ -903,10 +929,15 @@ export async function exportPptx(
     fills: slideFills[i],
   }));
   buf = await injectAnim(buf, anims, { safe: false });
+  // Brand theme (colours + fonts) instead of the Office theme pptxgenjs writes.
+  {
+    const { injectTheme, themeFromIr } = await import('./theme.js');
+    buf = await injectTheme(buf, themeFromIr(ir, ir.meta.title ?? 'Slaide'));
+  }
   // Embed the deck's web fonts (best-effort) so the file renders on machines that lack them.
-  if (opts.embedFonts !== false && ir.fontImports.length) {
+  if (opts.embedFonts !== false && (ir.fontImports.length || ir.fontFiles?.length)) {
     const { embedFonts } = await import('./embed-fonts.js');
-    buf = await embedFonts(buf, ir.fontImports);
+    buf = await embedFonts(buf, ir.fontImports, readFontFiles(ir, [dirname(resolve(deckPath)), masterDir]));
   }
   writeFileSync(opts.out, buf);
   return opts.out;
@@ -926,4 +957,20 @@ function paragraphBuilds(runs: Run[]): boolean[] {
   }
   flags.push(cur); // trailing paragraph (EXTRACT clears the last run's breakLine)
   return flags;
+}
+
+/** Read the theme's `file`-provider faces (TTF/OTF) for embedding; a file that can't be read
+ *  is skipped (the export still succeeds, PowerPoint substitutes that face). */
+function readFontFiles(ir: import('../types.js').DeckIR, dirs: string[]): import('./embed-fonts.js').FileFace[] {
+  const out: import('./embed-fonts.js').FileFace[] = [];
+  for (const f of ir.fontFiles ?? []) {
+    if (!/\.(ttf|otf)(\?|$)/i.test(f.src) || /^[a-z]+:/i.test(f.src)) continue;
+    const abs = dirs.map((d) => resolve(d, f.src.replace(/^\.\//, ''))).find((p) => existsSync(p));
+    if (!abs) {
+      console.warn(`[pptx-fonts] font file not found: ${f.src}`);
+      continue;
+    }
+    out.push({ family: f.family, weight: f.weight, italic: f.italic, data: readFileSync(abs) });
+  }
+  return out;
 }

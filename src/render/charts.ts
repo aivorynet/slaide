@@ -106,12 +106,15 @@ export const CHARTS_BOOT_JS = String.raw`
   }
   // How much vertical room the chart really has: from its own top edge down to the
   // bottom of the slide's content box, less anything stacked below it in the same
-  // column. Returns 0 when that can't be worked out.
+  // column. Returns 0 when that can't be worked out. The rects are screen px AFTER the
+  // stage's CSS scale; the result is layout px (the unit of the chart height), so a
+  // scaled stage (a tablet's ~0.4) no longer caps the chart at ~40% of its room.
   function roomBelow(el){
     var layer = el.closest ? el.closest('.sl-layer-content') : null;
     if(!layer || !layer.clientHeight) return 0;
     var lr = layer.getBoundingClientRect(), er = el.getBoundingClientRect();
-    var floorY = lr.bottom - (parseFloat(window.getComputedStyle(layer).paddingBottom)||0);
+    var s = (lr.height / layer.offsetHeight) || 1;
+    var floorY = lr.bottom - (parseFloat(window.getComputedStyle(layer).paddingBottom)||0) * s;
     var room = floorY - er.top;
     var kids = layer.getElementsByTagName('*');
     for(var i=0;i<kids.length;i++){
@@ -122,7 +125,7 @@ export const CHARTS_BOOT_JS = String.raw`
       if(r.right <= er.left + 1 || r.left >= er.right - 1) continue;    // another column
       room = Math.min(room, floorY - er.top - r.height);
     }
-    return Math.floor(room);
+    return Math.floor(room / s);
   }
   function renderEchart(el){
     if(!ensure('echart')) return Promise.resolve();

@@ -225,10 +225,19 @@ async function ribbiFaces(family: string, wantItalic: boolean): Promise<Face[]> 
  * Returns the buffer unchanged when there's nothing to embed or any fetch fails.
  * Emits one '[pptx-fonts]' summary line per export so silent degradation is visible in logs.
  */
-export async function embedFonts(pptxBuf: Buffer, fontImports: string[]): Promise<Buffer> {
+/** A theme-supplied (`file` provider) font face, already read from disk. */
+export interface FileFace {
+  family: string;
+  weight: number;
+  italic: boolean;
+  data: Buffer;
+}
+
+export async function embedFonts(pptxBuf: Buffer, fontImports: string[], fileFaces: FileFace[] = []): Promise<Buffer> {
   const cssUrls = fontImports.filter((u) => /fonts\.googleapis\.com/.test(u));
-  if (!cssUrls.length) return pptxBuf;
-  const declared = requestedFamilies(cssUrls);
+  if (!cssUrls.length && !fileFaces.length) return pptxBuf;
+  const fileFamilies = [...new Set(fileFaces.map((f) => f.family))];
+  const declared = [...new Set([...requestedFamilies(cssUrls), ...fileFamilies])];
   const fam = declared.join(',') || '(none)';
 
   const zip = await JSZip.loadAsync(pptxBuf);
@@ -247,18 +256,24 @@ export async function embedFonts(pptxBuf: Buffer, fontImports: string[]): Promis
   const rejected: string[] = [];
   for (const family of families) {
     let faces: Face[];
-    try {
-      faces = await ribbiFaces(family, italic);
-    } catch (e) {
-      console.warn(`[pptx-fonts] embed skipped (could not fetch font CSS): ${(e as Error).message} | families=${fam}`);
-      return pptxBuf;
+    const own = fileFaces.filter((f) => f.family.toLowerCase() === family.toLowerCase());
+    if (own.length) {
+      // Theme-supplied files: no download; the same checks below decide what PowerPoint gets.
+      faces = own.map((f) => ({ family: f.family, weight: f.weight, italic: f.italic, url: '', data: f.data }));
+    } else {
+      try {
+        faces = await ribbiFaces(family, italic);
+      } catch (e) {
+        console.warn(`[pptx-fonts] embed skipped (could not fetch font CSS): ${(e as Error).message} | families=${fam}`);
+        return pptxBuf;
+      }
+      await Promise.all(
+        faces.map(async (f) => {
+          try { f.data = await fetchBin(f.url); } catch { /* verified below */ }
+        }),
+      );
     }
     const slots: Partial<Record<SlotName, Buffer>> = {};
-    await Promise.all(
-      faces.map(async (f) => {
-        try { f.data = await fetchBin(f.url); } catch { /* verified below */ }
-      }),
-    );
     for (const f of faces) {
       const label = `${family} ${f.italic ? 'italic ' : ''}${f.weight}`;
       if (!f.data?.length) { rejected.push(`${label}: download failed`); continue; }

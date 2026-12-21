@@ -447,6 +447,10 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
         <svg viewBox="0 0 256 256" fill="currentColor"><path d="M200.77,53.89A103.27,103.27,0,0,0,128,24h-1.07A104,104,0,0,0,24,128c0,43,26.58,79.06,69.36,94.17A32,32,0,0,0,136,192a16,16,0,0,1,16-16h46.21a31.81,31.81,0,0,0,31.2-25.66,104.42,104.42,0,0,0,2.59-22.83A103.28,103.28,0,0,0,200.77,53.89ZM84,168a12,12,0,1,1,12-12A12,12,0,0,1,84,168ZM76,116a12,12,0,1,1,12-12A12,12,0,0,1,76,116Zm52-24a12,12,0,1,1,12-12A12,12,0,0,1,128,92Zm52,24a12,12,0,1,1,12-12A12,12,0,0,1,180,116Z"/></svg>
         Theme
       </button>
+      <button class="slv-btn slv-mode" id="slv-mode-coach" aria-pressed="false" hidden title="Coach — the AI reads the deck to you, times your rehearsal and gives feedback">
+        <svg viewBox="0 0 256 256" fill="currentColor"><path d="M128,176a48.05,48.05,0,0,0,48-48V64a48,48,0,0,0-96,0v64A48.05,48.05,0,0,0,128,176ZM96,64a32,32,0,0,1,64,0v64a32,32,0,0,1-64,0Zm40,143.6V232a8,8,0,0,1-16,0V207.6A80.11,80.11,0,0,1,48,128a8,8,0,0,1,16,0,64,64,0,0,0,128,0,8,8,0,0,1,16,0A80.11,80.11,0,0,1,136,207.6Z"/></svg>
+        Coach
+      </button>
     </div>
     <div class="slv-tabsep"></div>
     <div class="slv-tablist" role="tablist" aria-label="Ribbon tabs">
@@ -862,6 +866,16 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
     // current slide is preserved via the URL hash the runtime keeps in sync). Mirrors the web host's
     // __slvLiveRerender so the editor's structural dropdowns work identically on both.
     window.__slvLiveRerender = function(edits){ if(edits && edits.length) HOST.saveEdits(edits); };
+    // Native audience window (second screen): the runtime ignores nav keys here (mirror only). When
+    // it has focus (a click on the projector), relay nav keys to Rust, which replays them on the main.
+    if(/[?&]slvview=present([&#]|$)/.test(location.search)){
+      var FWD_KEYS = {ArrowRight:1,ArrowLeft:1,ArrowUp:1,ArrowDown:1,' ':1,Enter:1,PageDown:1,PageUp:1,
+                      Backspace:1,Home:1,End:1,b:1,B:1,w:1,W:1};
+      document.addEventListener('keydown', function(e){
+        if(!FWD_KEYS[e.key] || e.ctrlKey || e.altKey || e.metaKey) return;
+        e.preventDefault(); ipcSend('key:' + e.key);
+      }, true);
+    }
   }
 
   // Hosted web audience window: opened via window.open(...&slvview=present...) by openAudience()
@@ -1608,12 +1622,14 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
     function editing(){ var s = S(); return !!(s && s.editing && s.editing()); }
     // Editor-mode switch: Slides (element editor) <-> Theme (master editor). Theme opens the
     // master panel and frees the left dock by closing the slide navigator.
-    var modeSlide = q('#slv-mode-slide'), modeMaster = q('#slv-mode-master');
+    var modeSlide = q('#slv-mode-slide'), modeMaster = q('#slv-mode-master'), modeCoach = q('#slv-mode-coach');
     var thumbsBeforeMaster = false, bstripBeforeMaster = false;
     function setMode(master){
       if(modeSlide) modeSlide.setAttribute('aria-pressed', master ? 'false' : 'true');
       if(modeMaster) modeMaster.setAttribute('aria-pressed', master ? 'true' : 'false');
+      if(modeCoach) modeCoach.setAttribute('aria-pressed', 'false');
       var s = S();
+      if(s && s.coach) s.coach(false);                     // Slides/Theme always leave Coach mode
       if(master){
         thumbsBeforeMaster = q('#slv-thumbs').classList.contains('slv-open');
         bstripBeforeMaster = body.classList.contains('slv-bstrip-on');
@@ -1633,6 +1649,14 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
     }
     if(modeSlide) modeSlide.addEventListener('click', function(){ setMode(false); });
     if(modeMaster) modeMaster.addEventListener('click', function(){ setMode(true); });
+    // Coach (web only — the hosted shell installs s.coach via coach.ts wireCoachMode and unhides
+    // the button). Leaves Theme first; the shell owns the pressed state of all three buttons.
+    if(modeCoach) modeCoach.addEventListener('click', function(){
+      var s = S(); if(!s || !s.coach) return;
+      if(modeCoach.getAttribute('aria-pressed') === 'true'){ s.coach(false); return; }
+      if(modeMaster && modeMaster.getAttribute('aria-pressed') === 'true') setMode(false);
+      s.coach(true);
+    });
     function setEdit(on){
       var s = S(); if(!s || !s.edit) return;
       s.edit(on);
@@ -1735,6 +1759,16 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
           else if(f === 'alignLeft') ed.setElementAlign('left');
           else if(f === 'alignCenter') ed.setElementAlign('center');
           else if(f === 'alignRight') ed.setElementAlign('right');
+        });
+        // Keep the caret in the text. A click that took the focus also lost the caret, so the
+        // style the B button armed for the next letters never reached them.
+        b.addEventListener('mousedown', function(e){ e.preventDefault(); });
+      });
+      // B / I / U read pressed while that style applies at the caret (the editor emits it).
+      document.addEventListener('slaide-format', function(e){
+        var d = (e && e.detail) || {};
+        Array.prototype.forEach.call(q('#slv-band').querySelectorAll('.slv-fmt-toggle'), function(b){
+          b.setAttribute('aria-pressed', d[b.getAttribute('data-fmt')] ? 'true' : 'false');
         });
       });
     })();

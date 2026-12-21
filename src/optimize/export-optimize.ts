@@ -170,8 +170,9 @@ export async function optimizeExportHtml(
 
   const { chromium } = await loadPlaywright();
   const browser = opts.browser ?? (await chromium.launch());
+  let page: import('playwright').Page | undefined;
   try {
-    const page = await browser.newPage({ viewport: { width: opts.canvas.width, height: opts.canvas.height } });
+    page = await browser.newPage({ viewport: { width: opts.canvas.width, height: opts.canvas.height } });
     let out = html;
     if (needBake) {
       await page.setContent(out, { waitUntil: 'networkidle' });
@@ -259,6 +260,7 @@ export async function optimizeExportHtml(
     if (opts.image) out = await optimizeImagesInHtml(page, out, opts.image);
     return out;
   } finally {
+    await page?.close().catch(() => {}); // pooled browser: see render-png/shoot.ts shootHtml
     if (!opts.browser) await browser.close();
   }
 }
@@ -275,8 +277,9 @@ export async function optimizeImageBuffers(
   if (!targets.length) return result;
   const { chromium } = await loadPlaywright();
   const browser = injected ?? (await chromium.launch());
+  let page: import('playwright').Page | undefined;
   try {
-    const page = await browser.newPage();
+    page = await browser.newPage();
     for (const f of targets) {
       const ext = (f.name.match(/\.(png|jpe?g|webp)$/i)?.[1] || '').toLowerCase();
       const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
@@ -288,6 +291,7 @@ export async function optimizeImageBuffers(
     }
     return result;
   } finally {
+    await page?.close().catch(() => {}); // pooled browser: see render-png/shoot.ts shootHtml
     if (!injected) await browser.close();
   }
 }

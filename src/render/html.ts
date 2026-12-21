@@ -9,14 +9,22 @@ import { CHARTS_BOOT_JS, MERMAID_LIB_B64, ECHART_LIB_B64 } from './charts.js';
 import { extraHeadCss, extraBodyScript } from './inject.js';
 import { escapeHtml as esc, serializeStyle } from '../util.js';
 
+/** `{palette.x}` / `{role}` refs (the documented form) -> CSS vars; raw refs are invalid CSS
+ *  and the browser drops the whole background (dark layouts rendered on the light ground). */
+function colorRefCss(v: string): string {
+  return String(v ?? '')
+    .replace(/\{palette\.([\w-]+)\}/g, 'var(--palette-$1)')
+    .replace(/\{([\w-]+)\}/g, 'var(--color-$1)');
+}
+
 function backgroundCss(bg: BackgroundDef | null): string {
   if (!bg) return '';
-  if (bg.type === 'solid') return `background:${bg.color};`;
+  if (bg.type === 'solid') return `background:${colorRefCss(bg.color)};`;
   if (bg.type === 'gradient') {
     // Model-authored masters can ship a gradient without `stops` — degrade, never crash.
     if (!Array.isArray(bg.stops) || bg.stops.length === 0) return '';
     const angle = bg.angle ?? 135;
-    return `background:linear-gradient(${angle}deg, ${bg.stops.join(', ')});`;
+    return `background:linear-gradient(${angle}deg, ${bg.stops.map(colorRefCss).join(', ')});`;
   }
   if (bg.type === 'image') {
     // `stretch` is a friendly alias for CSS `100% 100%` (distort to fill, ignoring aspect).
@@ -224,7 +232,7 @@ ${chartBlock(pages)}</body>
   }
 
   const slides = ir.slides.map(renderSlideWeb).join('\n');
-  const extraCss = (ir.animCss ? ir.animCss : '') + extraHeadCss(ir);
+  const extraCss = (ir.fontCss ? ir.fontCss + '\n' : '') + (ir.animCss ? ir.animCss : '') + extraHeadCss(ir);
   const notes = JSON.stringify(ir.slides.map((s) => (s.notes ? mdToInline(s.notes) : null)));
   // The position indicator (progress bar + counter chip) is gated by the master/headmatter
   // `ui.progress` toggle; the floating counter is additionally suppressed when a themed

@@ -6,6 +6,42 @@ All notable changes to slaide are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-21
+
+### Added
+
+- **PowerPoint import keeps the company master for new slides.** The imported master now
+  carries named layouts for new slides (`title-content`, `cover`, `two-cols`, `section`,
+  `title-image`, ...) next to the exact `slideN` layouts of the imported slides. Every named
+  layout shows the company logo, the footer line and the slide number in the template's own
+  box (master text such as "‹Nr.›" no longer leaks). Brand colours replace the stock Office
+  palette, and a brand font set inline on the runs wins over a stock Office theme font.
+- **Open brand fonts load on import.** `importPptxFile` looks up fonts that are not on Google
+  Fonts in the Fontsource catalogue and links their TTF files (font provider `file`). This
+  makes a network call during import (4 s timeout, at most 6 families; no network gives the
+  old result). Turn it off with `SLAIDE_FONT_LOOKUP=0` or `fontLookup: false`.
+
+- **Coach mode switch in the web ribbon.** The editor-mode switch reads *Slides | Theme | Coach*
+  on the hosted web app. The Coach button stays hidden in the native viewer; the hosted shell
+  installs `window.slaide.coach(on)` and unhides it. The coach reads the deck aloud, times a
+  rehearsal, and hands back feedback per slide.
+- **The desktop viewer opens PowerPoint files.** Open a `.pptx` from *File → Open*, from the
+  command line, or with *Open with → Slaide* in Explorer. The viewer runs `slaide import` into
+  a cache folder and shows the deck; a second open of the same file is instant. A `.key` takes
+  the same path, so it opens only where `slaide import` can convert it (LibreOffice on PATH,
+  legacy Keynote files). This needs Node and the npm CLI: `slaide app` now writes a small
+  `slaide.js` link next to the viewer so that a double-click also finds it.
+  `slaide-view --register` adds Slaide to *Open with* for `.pptx` and `.key` and does not
+  change the default app. Edits to an imported deck live in the temp cache folder.
+
+### Fixed
+
+- **Arrow keys work when you present on a second screen.** The projector window took the
+  keyboard focus, and it ignores slide keys, so the arrows did nothing. The viewer now gives the
+  focus back to the main window, and keys pressed on the projector window drive the deck too.
+- **Inserted images show after File → Open.** The viewer served deck assets from the folder of
+  the first deck, also after a switch to another deck.
+
 ## [1.2.11] - 2026-09-15
 
 ### Fixed

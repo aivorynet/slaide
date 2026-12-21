@@ -12,12 +12,15 @@ import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import { readFileSync } from 'node:fs';
 import { todayFormatted } from '../compiler/chrome.js';
+import { svgFromPaths, presetPaths, connectorPaths, type GeomPath, type PathCmd } from './geometry.js';
 
 const EMU_PER_PX = 12700; // PowerPoint points map 1:1 to px in this design space
 const px = (emu: number) => Math.round(emu / EMU_PER_PX);
 
-const flat = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', removeNSPrefix: false, trimValues: false });
-const ordered = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', preserveOrder: true, trimValues: false });
+// parseTagValue:false — text stays text. With number coercion a run ".000" became 0 and "007"
+// became 7, so "2"+"0"+".000" (a split "20.000") imported as "200".
+const flat = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', removeNSPrefix: false, trimValues: false, parseTagValue: false });
+const ordered = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', preserveOrder: true, trimValues: false, parseTagValue: false });
 
 function arr<T>(v: T | T[] | undefined): T[] {
   if (v === undefined || v === null) return [];
@@ -85,6 +88,9 @@ export interface ImpRun {
   baseline?: 'sup' | 'sub';
   href?: string;
   br?: boolean; // a hard line break inside the paragraph
+  /** Set on an `a:fld` run: the field type, lower-case ("slidenum", "datetime1", …). A layout's
+   *  design layer drops these (their cached master text is "‹Nr.›" or an old date). */
+  field?: string;
 }
 export interface ImpPara {
   runs: ImpRun[];
@@ -107,7 +113,7 @@ export interface ImpTable {
   heights: number[];
 }
 export interface ImpShape {
-  kind: 'text' | 'image' | 'rect' | 'raster' | 'table';
+  kind: 'text' | 'image' | 'rect' | 'raster' | 'table' | 'svg' | 'chart';
   x: number;
   y: number;
   w: number;
@@ -131,6 +137,10 @@ export interface ImpShape {
   radius?: number; // rounded-rect corner px
   ellipse?: boolean; // preset geometry is an ellipse/circle (border-radius 50%)
   table?: ImpTable;
+  /** kind:'svg' — the shape outline drawn as inline SVG (custom/preset geometry, connectors). */
+  svg?: string;
+  /** kind:'chart' — an ECharts option rebuilt from the chart part's cached data. */
+  chart?: Record<string, unknown>;
   /** Present on kind:'raster' shapes that still need a PNG exported via PowerPoint COM. */
   rasterReq?: { name?: string; id?: string; reason: string };
 }
@@ -142,11 +152,56 @@ export interface ImpSlide {
   shapes: ImpShape[];
   notes?: string;
   background?: ImpBackground;
+  /** Key of the source slideLayout this slide uses (see ImportIR.layouts). */
+  layout?: string;
+}
+/** A source PowerPoint layout the deck uses: its name, placeholder boxes and design layer. */
+export interface ImpLayout {
+  key: string; // layout part path
+  name: string; // p:cSld name ("Title and Content")
+  placeholders: {
+    type: string;
+    idx: string;
+    box: { x: number; y: number; w: number; h: number };
+    valign?: 'top' | 'center' | 'bottom';
+    size?: number;
+    font?: string;
+    weight?: number;
+    color?: string;
+    align?: string;
+  }[];
+  /** The slide master's body placeholder box — the template's standard content area. */
+  masterBody?: { x: number; y: number; w: number; h: number };
+  /** The slide master's title placeholder box. */
+  masterTitle?: { x: number; y: number; w: number; h: number };
+  /** `p:sldLayout@type` (title, obj, twoObj, secHead, titleOnly, picTx, blank, cust, …). */
+  type?: string;
+  background?: ImpBackground;
+  /** Master + layout design shapes (logo, rules, …) — the same list painted behind each slide. */
+  decorations: ImpShape[];
+}
+/** Brand read from the slide master's own text styles (many corporate decks keep the Office
+ *  theme and set fonts/colours there) plus the dominant saturated shape colours. */
+export interface ImpBrand {
+  headingFont?: string;
+  bodyFont?: string;
+  heading?: string;
+  text?: string;
+  /** Master title / body (level 1) text size, px. */
+  titleSize?: number;
+  bodySize?: number;
+  /** Saturated fill colours by frequency, most used first (hex). */
+  accents: string[];
 }
 export interface ImportIR {
   canvas: { w: number; h: number };
   theme: { palette: Record<string, string>; fontMajor: string; fontMinor: string; nonGoogleFonts: string[] };
   slides: ImpSlide[];
+  /** Source layouts in first-use order (only those a slide uses). */
+  layouts?: ImpLayout[];
+  /** Typefaces the PPTX embeds (p:embeddedFontLst) — usually MTX-compressed subsets. */
+  embeddedFonts?: string[];
+  brand?: ImpBrand;
   /** Every media file under ppt/media/*, not just the ones a shape placed. `placed: false`
    *  means the file was never individually rendered — it lived only inside a dropped subtree
    *  (see `reason`) or wasn't referenced by any slide/layout/master at all ("orphaned"). Only
@@ -171,6 +226,8 @@ interface Xform {
   rot: number;
   flipH: boolean;
   flipV: boolean;
+  /** The enclosing group's fill, for children that say <a:grpFill/>. */
+  grpFill?: string;
 }
 const IDENTITY: Xform = { ax: 0, bx: 1, ay: 0, by: 1, rot: 0, flipH: false, flipV: false };
 
@@ -351,6 +408,17 @@ interface RunDefaults {
   gradient?: string;
   bold?: boolean;
   italic?: boolean;
+  /** The paragraph level has a bullet (buChar / buAutoNum) unless the paragraph turns it off. */
+  bullet?: boolean;
+  /** Paragraph alignment of the level (a:lvlNpPr@algn: l, ctr, r, just). */
+  align?: string;
+}
+/** Bullet on/off from a paragraph-level style node (a:lvlNpPr), undefined when it says nothing. */
+function bulletOf(lvl: ONode | undefined): boolean | undefined {
+  if (!lvl) return undefined;
+  if (ochild(lvl, 'a:buNone')) return false;
+  if (ochild(lvl, 'a:buChar') || ochild(lvl, 'a:buAutoNum')) return true;
+  return undefined;
 }
 interface PhInfo {
   box?: { x: number; y: number; w: number; h: number };
@@ -440,13 +508,20 @@ function indexPlaceholders(spTree: ONode | undefined, ctx: ColorCtx, major: stri
     const bodyPr = odeep(ochild(sp, 'p:txBody'), 'a:bodyPr');
     const lvl1 = odeep(ochild(sp, 'p:txBody'), 'a:lvl1pPr');
     const defRPr = lvl1 ? ochild(lvl1, 'a:defRPr') : undefined;
+    const bu = bulletOf(lvl1);
+    const algn = oattr(lvl1, 'algn');
+    let run = defRPr ? runDefaultsFromRPr(defRPr, ctx, major, minor) : undefined;
+    if (bu !== undefined) run = { ...(run ?? {}), bullet: bu };
+    if (algn) run = { ...(run ?? {}), align: algn };
     const info: PhInfo = {
       box,
       valign: anchorToValign(oattr(bodyPr, 'anchor')),
-      run: defRPr ? runDefaultsFromRPr(defRPr, ctx, major, minor) : undefined,
+      run,
     };
     const keyFull = `${type}#${idx}`;
-    into[keyFull] = mergePhInfo(into[keyFull], info);
+    // A layout placeholder without its own geometry (footer, slide number, date in most stock
+    // themes, which use other idx values than the master) inherits the master's box by type.
+    into[keyFull] = mergePhInfo(into[keyFull] ?? into[type], info);
     if (idx === '' || !into[type]) into[type] = mergePhInfo(into[type], info); // by-type fallback
   }
 }
@@ -460,6 +535,10 @@ function txStylesFrom(masterRoot: ONode | undefined, ctx: ColorCtx, major: strin
       const lvl = ochild(styleNode, `a:lvl${i}pPr`);
       const defRPr = lvl ? ochild(lvl, 'a:defRPr') : undefined;
       out[i - 1] = defRPr ? runDefaultsFromRPr(defRPr, ctx, major, minor) : {};
+      const bu = bulletOf(lvl);
+      if (bu !== undefined) out[i - 1].bullet = bu;
+      const algn = oattr(lvl, 'algn');
+      if (algn) out[i - 1].align = algn;
     }
     return out;
   };
@@ -500,7 +579,7 @@ function sameStyle(a: ImpRun, b: ImpRun): boolean {
 }
 function mergeRuns(runs: ImpRun[]): void {
   for (let i = runs.length - 1; i > 0; i--) {
-    if (sameStyle(runs[i - 1], runs[i])) {
+    if (!runs[i - 1].field && !runs[i].field && sameStyle(runs[i - 1], runs[i])) {
       runs[i - 1].text += runs[i].text;
       runs.splice(i, 1);
     }
@@ -544,7 +623,9 @@ function parseTxBody(
       if (t !== 'a:r' && t !== 'a:fld') continue;
       const rPr = ochild(node, 'a:rPr');
       let text: string;
+      let field: string | undefined;
       if (t === 'a:fld') {
+        field = (oattr(node, 'type') ?? 'field').toLowerCase();
         text = fieldText(oattr(node, 'type'), otext(ochild(node, 'a:t')));
       } else {
         text = otext(ochild(node, 'a:t'));
@@ -577,17 +658,19 @@ function parseTxBody(
         caps: cap === 'all' ? 'all' : cap === 'small' ? 'small' : undefined,
         baseline: baseline > 0 ? 'sup' : baseline < 0 ? 'sub' : undefined,
         href,
+        ...(field ? { field } : {}),
       });
     }
     if (!runs.length) continue;
     mergeRuns(runs);
     paras.push({
       runs,
-      bullet: !!(buChar || buAuto) && !buNone,
+      // Own bullet, else the inherited one (master body style / placeholder list style).
+      bullet: buNone ? false : !!(buChar || buAuto) || !!def?.bullet,
       bulletChar: buChar ? oattr(buChar, 'char') : undefined,
       ordered: !!buAuto,
       level: Number(oattr(pPr, 'lvl')) || 0,
-      align: oattr(pPr, 'algn'),
+      align: oattr(pPr, 'algn') ?? def?.align,
       lineHeight: lnSpcPct ? Number(oattr(lnSpcPct, 'val')) / 100000 : undefined,
       spaceBefore: spcBef ? Math.round(Number(oattr(spcBef, 'val')) / 100) : undefined,
       spaceAfter: spcAft ? Math.round(Number(oattr(spcAft, 'val')) / 100) : undefined,
@@ -727,6 +810,109 @@ interface WalkCtx {
   warnings: string[];
   /** When walking a layout/master, skip placeholder shapes (the slide fills those). */
   skipPlaceholders?: boolean;
+  /** No rasterizer will run (reconstruct): draw custom geometry / connectors as SVG and walk
+   *  into complex groups instead of emitting raster requests that would end up as gaps. */
+  vector?: boolean;
+  /** SmartArt: the pre-drawn shape tree PowerPoint stores with each diagram (ppt/diagrams/
+   *  drawingN.xml), keyed by the frame's r:dm id, with `dsp:` tags renamed to `p:`. */
+  diagrams?: Record<string, ONode>;
+  /** Native charts: the parsed chart part (ppt/charts/chartN.xml) by the frame's r:id. */
+  charts?: Record<string, ONode>;
+}
+
+/** Cached values of a c:cat / c:val / c:tx reference (strCache or numCache), by point index. */
+function cacheValues(ref: ONode | undefined): string[] {
+  const cache = odeep(ref, 'c:strCache') ?? odeep(ref, 'c:numCache') ?? odeep(ref, 'c:multiLvlStrCache');
+  const out: string[] = [];
+  for (const pt of ochildren(cache, 'c:pt')) out[Number(oattr(pt, 'idx')) || 0] = otext(ochild(pt, 'c:v'));
+  if (!out.length) for (const v of oall(ref, 'c:v')) out.push(otext(v)); // c:tx with a literal c:v
+  return Array.from(out, (v) => v ?? '');
+}
+
+/** A native PowerPoint chart (bar/column/line/area/pie/doughnut/scatter) -> ECharts option from
+ *  the data PowerPoint caches in the chart part; undefined for chart types we don't map. */
+function chartOption(chartRoot: ONode, cctx: ColorCtx): Record<string, unknown> | undefined {
+  const plot = odeep(chartRoot, 'c:plotArea');
+  if (!plot) return undefined;
+  const title = otext(odeep(odeep(chartRoot, 'c:title'), 'c:rich')).trim() || undefined;
+  const series: Record<string, unknown>[] = [];
+  let cats: string[] = [];
+  let horizontal = false;
+  let pie = false;
+  const num = (v: string) => (v === '' || isNaN(Number(v)) ? null : Number(v));
+  for (const group of kids(plot)) {
+    const t = tagOf(group);
+    const kind = ({ 'c:barChart': 'bar', 'c:bar3DChart': 'bar', 'c:lineChart': 'line', 'c:line3DChart': 'line', 'c:areaChart': 'area',
+      'c:pieChart': 'pie', 'c:pie3DChart': 'pie', 'c:doughnutChart': 'doughnut', 'c:scatterChart': 'scatter' } as Record<string, string>)[t];
+    if (!kind) continue;
+    if (kind === 'bar' && oattr(ochild(group, 'c:barDir'), 'val') === 'bar') horizontal = true;
+    const grouping = oattr(ochild(group, 'c:grouping'), 'val');
+    const stacked = grouping === 'stacked' || grouping === 'percentStacked';
+    for (const ser of ochildren(group, 'c:ser')) {
+      const name = cacheValues(ochild(ser, 'c:tx'))[0] || undefined;
+      const color = solidFill(ochild(ser, 'c:spPr'), cctx) ?? colorFrom(ochild(ochild(ochild(ser, 'c:spPr'), 'a:ln'), 'a:solidFill'), cctx);
+      if (kind === 'scatter') {
+        const xs = cacheValues(ochild(ser, 'c:xVal')).map(num);
+        const ys = cacheValues(ochild(ser, 'c:yVal')).map(num);
+        series.push({ type: 'scatter', name, data: ys.map((y, i) => [xs[i], y]), ...(color ? { itemStyle: { color } } : {}) });
+        continue;
+      }
+      const c = cacheValues(ochild(ser, 'c:cat'));
+      if (c.length > cats.length) cats = c;
+      const vals = cacheValues(ochild(ser, 'c:val')).map(num);
+      if (kind === 'pie' || kind === 'doughnut') {
+        pie = true;
+        // per-point colours (c:dPt) — a pie slice is coloured one by one
+        const ptColor: Record<number, string> = {};
+        for (const dpt of ochildren(ser, 'c:dPt')) {
+          const col = solidFill(ochild(dpt, 'c:spPr'), cctx);
+          if (col) ptColor[Number(oattr(ochild(dpt, 'c:idx'), 'val')) || 0] = col;
+        }
+        series.push({
+          type: 'pie', name, ...(kind === 'doughnut' ? { radius: ['45%', '70%'] } : {}),
+          data: vals.map((v, i) => ({ name: c[i] ?? String(i + 1), value: v, ...(ptColor[i] ? { itemStyle: { color: ptColor[i] } } : {}) })),
+        });
+        continue;
+      }
+      series.push({
+        type: kind === 'area' ? 'line' : kind, name, data: vals,
+        ...(kind === 'area' ? { areaStyle: {} } : {}),
+        ...(stacked ? { stack: 'total' } : {}),
+        ...(color ? { itemStyle: { color }, ...(kind !== 'bar' ? { lineStyle: { color } } : {}) } : {}),
+      });
+    }
+  }
+  if (!series.length) return undefined;
+  const opt: Record<string, unknown> = {};
+  if (title) opt.title = { text: title };
+  if (series.length > 1 || pie) opt.legend = {};
+  if (!pie) {
+    const scatter = series.every((x) => x.type === 'scatter');
+    const catAxis = { type: 'category', data: cats };
+    const valAxis = { type: 'value' };
+    opt.xAxis = scatter ? valAxis : horizontal ? valAxis : catAxis;
+    opt.yAxis = scatter ? valAxis : horizontal ? catAxis : valAxis;
+  }
+  opt.series = series;
+  return opt;
+}
+
+/** Every descendant node with this tag (document order). */
+function oall(n: ONode | undefined, tag: string, out: ONode[] = []): ONode[] {
+  for (const c of kids(n)) {
+    if (tagOf(c) === tag) out.push(c);
+    oall(c, tag, out);
+  }
+  return out;
+}
+
+/** Rename `dsp:` (diagram drawing) tags to their `p:` twins so the slide walker reads them. */
+function dspToP(n: ONode): ONode {
+  const t = tagOf(n);
+  const nt = t.startsWith('dsp:') ? 'p:' + t.slice(4) : t;
+  const out: ONode = { [nt]: Array.isArray(n[t]) ? (n[t] as ONode[]).map(dspToP) : n[t] };
+  if (n[':@']) out[':@'] = n[':@'];
+  return out;
 }
 
 /** Recursively collect every r:embed / r:id referenced anywhere in a subtree — used to attribute
@@ -842,9 +1028,11 @@ function handleSp(sp: ONode, T: Xform, ctx: WalkCtx, out: ImpShape[]) {
   const flipH = (oattr(xf, 'flipH') === '1') !== T.flipH;
   const flipV = (oattr(xf, 'flipV') === '1') !== T.flipV;
 
-  // Custom geometry -> rasterize (we can't reproduce arbitrary paths).
+  // Custom geometry: SVG when no rasterizer will run (and the path is parseable), else raster.
   const prst = oattr(ochild(spPr, 'a:prstGeom'), 'prst');
-  if (ochild(spPr, 'a:custGeom')) {
+  const custGeom = ochild(spPr, 'a:custGeom');
+  const custPaths = custGeom && ctx.vector ? custGeomPaths(custGeom, ochild(xf, 'a:ext')) : undefined;
+  if (custGeom && !custPaths) {
     markGroupMedia(sp, ctx, 'custom-geometry');
     out.push({ kind: 'raster', ...box, rotation: rot || undefined, name, id, rasterReq: { name, id, reason: 'custom-geometry' } });
     return;
@@ -856,20 +1044,30 @@ function handleSp(sp: ONode, T: Xform, ctx: WalkCtx, out: ImpShape[]) {
   // placeholder that only recolours doesn't wipe the inherited size).
   const role = rolePh(phType);
   let def: RunDefaults = mergeRunDefaults(ctx.inherit.txStyles[role]?.[0], inh?.run) ?? {};
-  const lstDefRPr = odeep(ochild(ochild(sp, 'p:txBody'), 'a:lstStyle'), 'a:defRPr');
+  // The shape's own list style: level 1 (a:lvl1pPr), not the a:defPPr that often comes first
+  // and carries only a language tag; its alignment and bullet count too.
+  const lst = ochild(ochild(sp, 'p:txBody'), 'a:lstStyle');
+  const lvl1 = ochild(lst, 'a:lvl1pPr');
+  const lstDefRPr = ochild(lvl1, 'a:defRPr') ?? odeep(lst, 'a:defRPr');
   if (lstDefRPr) def = mergeRunDefaults(def, runDefaultsFromRPr(lstDefRPr, ctx.color, ctx.major, ctx.minor)) ?? def;
+  const lstAlign = oattr(lvl1, 'algn');
+  const lstBullet = bulletOf(lvl1);
+  if (lstAlign || lstBullet !== undefined) def = { ...def, ...(lstAlign ? { align: lstAlign } : {}), ...(lstBullet !== undefined ? { bullet: lstBullet } : {}) };
   const paras = parseTxBody(ochild(sp, 'p:txBody'), ctx.color, ctx.major, ctx.minor, def, ctx.nonGoogle, ctx.fieldText);
   const bodyPr = odeep(ochild(sp, 'p:txBody'), 'a:bodyPr');
   const valign = anchorToValign(oattr(bodyPr, 'anchor')) ?? inh?.valign;
   const fi = fillInfo(spPr, ctx.color);
   let fillColor = fi.gradient ?? fi.color;
   let stroke = strokeOf(spPr, ctx.color);
+  // <a:grpFill/>: the shape takes its enclosing group's fill (and NOT its theme style colour).
+  const grpFill = ochild(spPr, 'a:grpFill') !== undefined;
+  if (!fillColor && grpFill) fillColor = T.grpFill;
 
   // Fall back to the shape's theme style references (p:style/fillRef,lnRef) when the
   // shape has no direct fill/line — idx "0" means none. Many template shapes (cards,
   // pills) are coloured this way; without it they reconstruct as empty boxes.
   const styleNode = ochild(sp, 'p:style');
-  if (!fillColor && styleNode && !ochild(spPr, 'a:noFill')) {
+  if (!fillColor && !grpFill && styleNode && !ochild(spPr, 'a:noFill')) {
     const fillRef = ochild(styleNode, 'a:fillRef');
     if (fillRef && oattr(fillRef, 'idx') && oattr(fillRef, 'idx') !== '0') fillColor = colorFrom(fillRef, ctx.color);
   }
@@ -880,13 +1078,35 @@ function handleSp(sp: ONode, T: Xform, ctx: WalkCtx, out: ImpShape[]) {
       if (lc) stroke = { color: lc, width: 1 };
     }
   }
-  const ellipse = prst === 'ellipse';
-  const radius = prst === 'roundRect' ? Math.round(Math.min(box.w, box.h) * 0.12) : undefined;
+  const ellipse = prst === 'ellipse' || prst === 'flowChartConnector';
+  const adj = presetAdjust(spPr);
+  const radius =
+    prst === 'roundRect' ? Math.round(Math.min(box.w, box.h) * Math.min(0.5, (adj.adj ?? 16667) / 100000))
+    : prst === 'flowChartTerminator' ? Math.round(Math.min(box.w, box.h) / 2)
+    : undefined;
 
+  // Outline shapes CSS can't draw (freeforms, arrows, chevrons, …) -> inline SVG behind any text.
+  const paths = custPaths ?? (prst ? presetPaths(prst, box.w, box.h, adj) : undefined);
+  if (paths && (fillColor || stroke)) {
+    const svg = svgFromPaths(paths, box.w, box.h, { fill: fillColor, stroke });
+    if (svg) {
+      out.push({ kind: 'svg', ...box, name, id, svg, rotation: rot || undefined, flipH: flipH || undefined, flipV: flipV || undefined });
+      fillColor = undefined;
+      stroke = undefined;
+    }
+  }
+
+  // SmartArt drawings place the text in its own rectangle (dsp:txXfrm, renamed p:txXfrm).
+  const txBox = composedBoxOf(ochild(sp, 'p:txXfrm'), T);
+  if (paras.length && txBox && (fillColor || stroke)) {
+    out.push({ kind: 'rect', ...box, name, id, fill: fillColor, stroke, rotation: rot || undefined, radius, ellipse: ellipse || undefined });
+    fillColor = undefined;
+    stroke = undefined;
+  }
   if (paras.length) {
     out.push({
       kind: 'text',
-      ...box,
+      ...(txBox ?? box),
       ph: phType,
       name,
       id,
@@ -908,6 +1128,69 @@ function handleSp(sp: ONode, T: Xform, ctx: WalkCtx, out: ImpShape[]) {
   // else: an unfilled, textless shape — nothing to render.
 }
 
+/** a:avLst guide values (`<a:gd name="adj" fmla="val 30000"/>`) by name. */
+function presetAdjust(spPr: ONode | undefined): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const gd of ochildren(ochild(ochild(spPr, 'a:prstGeom'), 'a:avLst'), 'a:gd')) {
+    const m = (oattr(gd, 'fmla') ?? '').match(/^val\s+(-?\d+)/);
+    const n = oattr(gd, 'name');
+    if (m && n) out[n] = Number(m[1]);
+  }
+  return out;
+}
+
+/** Outline width of a:ln in px (DrawingML default 0.75pt = 1px). */
+function lineWidth(spPr: ONode | undefined): number {
+  const w = oattr(ochild(spPr, 'a:ln'), 'w');
+  return w ? Math.max(1, Math.round(px(Number(w)) * 10) / 10) : 1;
+}
+
+/** a:custGeom -> path list, or undefined when a point uses a guide formula we can't evaluate
+ *  (then the caller falls back to a raster request). Literal coordinates and `val N` guides
+ *  cover what PowerPoint writes for freeforms and imported vector icons. */
+function custGeomPaths(custGeom: ONode, ext: ONode | undefined): GeomPath[] | undefined {
+  const guides: Record<string, number> = {};
+  for (const gd of [...ochildren(ochild(custGeom, 'a:avLst'), 'a:gd'), ...ochildren(ochild(custGeom, 'a:gdLst'), 'a:gd')]) {
+    const m = (oattr(gd, 'fmla') ?? '').match(/^val\s+(-?[\d.]+)$/);
+    const n = oattr(gd, 'name');
+    if (m && n) guides[n] = Number(m[1]);
+  }
+  let bad = false;
+  const num = (v: string | undefined): number => {
+    if (v === undefined) return 0;
+    if (/^-?[\d.]+$/.test(v)) return Number(v);
+    if (v in guides) return guides[v];
+    bad = true;
+    return 0;
+  };
+  const pt = (n: ONode | undefined): [number, number] => [num(oattr(n, 'x')), num(oattr(n, 'y'))];
+  const paths: GeomPath[] = [];
+  for (const path of ochildren(ochild(custGeom, 'a:pathLst'), 'a:path')) {
+    const cmds: PathCmd[] = [];
+    for (const c of kids(path)) {
+      const t = tagOf(c);
+      const pts = ochildren(c, 'a:pt');
+      if (t === 'a:moveTo') cmds.push({ op: 'M', pts: pt(pts[0]) });
+      else if (t === 'a:lnTo') cmds.push({ op: 'L', pts: pt(pts[0]) });
+      else if (t === 'a:cubicBezTo' && pts.length === 3) cmds.push({ op: 'C', pts: [...pt(pts[0]), ...pt(pts[1]), ...pt(pts[2])] });
+      else if (t === 'a:quadBezTo' && pts.length === 2) cmds.push({ op: 'Q', pts: [...pt(pts[0]), ...pt(pts[1])] });
+      else if (t === 'a:arcTo')
+        cmds.push({ op: 'A', wR: num(oattr(c, 'wR')), hR: num(oattr(c, 'hR')), stAng: num(oattr(c, 'stAng')) / 60000, swAng: num(oattr(c, 'swAng')) / 60000 });
+      else if (t === 'a:close') cmds.push({ op: 'Z' });
+    }
+    if (!cmds.length) continue;
+    paths.push({
+      // No w/h: coordinates are in the shape's own EMU extent.
+      w: num(oattr(path, 'w')) || Number(oattr(ext, 'cx')) || 0,
+      h: num(oattr(path, 'h')) || Number(oattr(ext, 'cy')) || 0,
+      fill: oattr(path, 'fill') !== 'none',
+      stroke: oattr(path, 'stroke') !== '0' && oattr(path, 'stroke') !== 'false',
+      cmds,
+    });
+  }
+  return bad || !paths.length ? undefined : paths;
+}
+
 /** a:srcRect l/t/r/b -> fractions (0..1) of the source image, or undefined when the
  *  element is absent or all four insets are zero (no crop -> byte-identical import). */
 function cropFromBlipFill(blipFill: ONode | undefined): { l: number; t: number; r: number; b: number } | undefined {
@@ -927,7 +1210,16 @@ function cropFromBlipFill(blipFill: ONode | undefined): { l: number; t: number; 
 function handlePic(pic: ONode, T: Xform, ctx: WalkCtx, out: ImpShape[]) {
   const spPr = ochild(pic, 'p:spPr');
   const xf = ochild(spPr, 'a:xfrm');
-  const box = composedBoxOf(xf, T);
+  let box = composedBoxOf(xf, T);
+  // A picture placeholder (<p:ph type="pic"/>) usually carries no xfrm: its box is the
+  // layout's (or master's) placeholder box, exactly as for p:sp placeholders.
+  const ph = odeep(ochild(pic, 'p:nvPicPr'), 'p:ph');
+  if (ph && ctx.skipPlaceholders) return;
+  if (!box && ph) {
+    const t = oattr(ph, 'type') ?? 'body';
+    const k = `${t}#${oattr(ph, 'idx') ?? ''}`;
+    box = (ctx.inherit.ph[k] ?? ctx.inherit.ph[`body#${oattr(ph, 'idx') ?? ''}`] ?? ctx.inherit.ph[t])?.box;
+  }
   const blipFill = ochild(pic, 'p:blipFill');
   const blip = odeep(blipFill, 'a:blip');
   const embed = oattr(blip, 'r:embed');
@@ -964,8 +1256,36 @@ function handleCxn(cxn: ONode, T: Xform, ctx: WalkCtx, out: ImpShape[]) {
   if (prst === 'straightConnector1' || prst === 'line') {
     // Thin rect spanning the bounding box diagonal is overkill; for axis-aligned
     // straight connectors the bbox is the line. Good enough for most diagrams.
-    out.push({ kind: 'rect', ...box, name, id, fill: lnColor ?? '#888', rotation: T.rot || undefined });
+    const lw = lineWidth(spPr);
+    if (box.w > lw * 2 && box.h > lw * 2) {
+      // A diagonal line: draw it, not its bounding box (the flip picks the diagonal).
+      const fh = (oattr(xf, 'flipH') === '1') !== T.flipH;
+      const fv = (oattr(xf, 'flipV') === '1') !== T.flipV;
+      const w = Math.round(box.w * 100) / 100, h = Math.round(box.h * 100) / 100;
+      const svg =
+        `<svg class="sl-geom" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" ` +
+        `style="display:block;width:100%;height:100%;overflow:visible"><path d="M${fh ? w : 0} ${fv ? h : 0}L${fh ? 0 : w} ${fv ? 0 : h}" fill="none" ` +
+        `stroke="${lnColor ?? '#888'}" stroke-width="${Math.round(lw * 100) / 100}" vector-effect="non-scaling-stroke"/></svg>`;
+      out.push({ kind: 'svg', ...box, name, id, svg, rotation: T.rot || undefined });
+      return;
+    }
+    const line = { ...box, w: Math.max(box.w, lw), h: Math.max(box.h, lw) };
+    if (box.h < lw) line.y = box.y - lw / 2;
+    if (box.w < lw) line.x = box.x - lw / 2;
+    out.push({ kind: 'rect', ...line, name, id, fill: lnColor ?? '#888', rotation: T.rot || undefined });
   } else {
+    const paths = ctx.vector && prst ? connectorPaths(prst, box.w, box.h) : undefined;
+    const svg = paths && svgFromPaths(paths, box.w, box.h, { stroke: { color: lnColor ?? '#888', width: lineWidth(spPr) } });
+    if (svg) {
+      const xf2 = ochild(spPr, 'a:xfrm');
+      out.push({
+        kind: 'svg', ...box, name, id, svg,
+        rotation: (xf2 ? Number(oattr(xf2, 'rot') || 0) / 60000 : 0) + T.rot || undefined,
+        flipH: ((oattr(xf2, 'flipH') === '1') !== T.flipH) || undefined,
+        flipV: ((oattr(xf2, 'flipV') === '1') !== T.flipV) || undefined,
+      });
+      return;
+    }
     markGroupMedia(cxn, ctx, 'connector');
     out.push({ kind: 'raster', ...box, name, id, rasterReq: { name, id, reason: 'connector' } });
   }
@@ -982,6 +1302,23 @@ function handleGraphicFrame(gf: ONode, T: Xform, ctx: WalkCtx, out: ImpShape[]) 
       out.push({ kind: 'table', ...box, name, id, table });
       return;
     }
+  }
+  // SmartArt: walk PowerPoint's own pre-drawn shapes (coordinates relative to the frame).
+  const dm = oattr(odeep(gf, 'dgm:relIds'), 'r:dm');
+  const drawing = dm ? ctx.diagrams?.[dm] : undefined;
+  if (drawing && box) {
+    const off = ochild(xfrm, 'a:off');
+    const tx = Number(oattr(off, 'x')) || 0, ty = Number(oattr(off, 'y')) || 0;
+    walkTree(drawing, { ...T, ax: T.ax + tx * T.bx, ay: T.ay + ty * T.by }, ctx, out);
+    return;
+  }
+  // Native chart: rebuild it as an editable chart from the data PowerPoint caches.
+  const chartRid = oattr(odeep(gf, 'c:chart'), 'r:id');
+  const chartRoot = chartRid ? ctx.charts?.[chartRid] : undefined;
+  const option = chartRoot && box ? chartOption(chartRoot, ctx.color) : undefined;
+  if (option && box) {
+    out.push({ kind: 'chart', ...box, name, id, chart: option });
+    return;
   }
   // Charts, SmartArt (dgm), OLE -> rasterize. Any media referenced inside (chart background
   // fills, SmartArt picture nodes, an OLE object's preview image) never gets an individual
@@ -1042,8 +1379,42 @@ function handleGroup(grp: ONode, T: Xform, ctx: WalkCtx, out: ImpShape[]) {
     return;
   }
   const childT = composeGroup(T, xf);
+  const own = fillInfo(grpSpPr, ctx.color);
+  childT.grpFill = own.gradient ?? own.color ?? T.grpFill;
   const box = composedBoxOf(xf, T);
   const rotDeg = Number(oattr(xf, 'rot') || 0) / 60000;
+  if (box && ctx.vector && (rotDeg !== 0 || groupIsComplex(grp))) {
+    // No rasterizer: walk the children (they are drawn one by one, freeforms as SVG). A rotated
+    // group turns its children about the GROUP centre, so rotate each child's centre to match.
+    const kidsOut: ImpShape[] = [];
+    walkTree(grp, { ...childT, rot: T.rot, flipH: T.flipH, flipV: T.flipV }, ctx, kidsOut);
+    const gcx = box.x + box.w / 2, gcy = box.y + box.h / 2;
+    // group flip: mirror each child about the group centre (PowerPoint flips before rotating)
+    const gFlipH = oattr(xf, 'flipH') === '1', gFlipV = oattr(xf, 'flipV') === '1';
+    for (const s of kidsOut) {
+      if (gFlipH) {
+        s.x = Math.round((2 * gcx - s.x - s.w) * 10) / 10;
+        s.flipH = !s.flipH || undefined;
+        if (s.rotation) s.rotation = -s.rotation;
+      }
+      if (gFlipV) {
+        s.y = Math.round((2 * gcy - s.y - s.h) * 10) / 10;
+        s.flipV = !s.flipV || undefined;
+        if (s.rotation) s.rotation = -s.rotation;
+      }
+    }
+    if (rotDeg) {
+      const rad = (rotDeg * Math.PI) / 180, cos = Math.cos(rad), sin = Math.sin(rad);
+      for (const s of kidsOut) {
+        const cx = s.x + s.w / 2 - gcx, cy = s.y + s.h / 2 - gcy;
+        s.x = Math.round((gcx + cx * cos - cy * sin - s.w / 2) * 10) / 10;
+        s.y = Math.round((gcy + cx * sin + cy * cos - s.h / 2) * 10) / 10;
+        s.rotation = (s.rotation ?? 0) + rotDeg;
+      }
+    }
+    out.push(...kidsOut);
+    return;
+  }
   // Rotated OR diagram-like groups -> rasterize the whole group as one image
   // (recursing would shatter a curved mind-map into dozens of mismatched pieces).
   if (box && (rotDeg !== 0 || groupIsComplex(grp))) {
@@ -1066,7 +1437,7 @@ function handleGroup(grp: ONode, T: Xform, ctx: WalkCtx, out: ImpShape[]) {
 // ---------------------------------------------------------------------------
 // Orchestration
 // ---------------------------------------------------------------------------
-export async function parsePptx(path: string, opts: { placeholders?: boolean } = {}): Promise<ImportIR> {
+export async function parsePptx(path: string, opts: { placeholders?: boolean; vector?: boolean } = {}): Promise<ImportIR> {
   const warnings: string[] = [];
   const zip = await JSZip.loadAsync(readFileSync(path));
   const readStr = async (p: string): Promise<string | null> => {
@@ -1083,8 +1454,20 @@ export async function parsePptx(path: string, opts: { placeholders?: boolean } =
   const sldSz = presFlat?.['p:presentation']?.['p:sldSz'];
   const canvas = { w: px(Number(sldSz?.['@_cx'])) || 1280, h: px(Number(sldSz?.['@_cy'])) || 720 };
 
-  // theme (first)
-  const themeFile = Object.keys(zip.files).find((f) => /ppt\/theme\/theme\d+\.xml$/.test(f));
+  // Deck theme = the FIRST slide master's own theme. Zip order is arbitrary: picking the first
+  // themeN.xml can pick the notes/handout master's theme (seen on real decks).
+  const presRelsEarly = flat.parse((await readStr('ppt/_rels/presentation.xml.rels')) ?? '');
+  const presRelMap: Record<string, string> = {};
+  for (const rel of arr(presRelsEarly?.['Relationships']?.['Relationship'])) presRelMap[rel['@_Id']] = rel['@_Target'];
+  const firstMasterRid = arr(presFlat?.['p:presentation']?.['p:sldMasterIdLst']?.['p:sldMasterId'])[0]?.['@_r:id'];
+  const firstMasterPath = firstMasterRid && presRelMap[firstMasterRid] ? 'ppt/' + presRelMap[firstMasterRid].replace(/^\.\.\//, '').replace(/^\/?ppt\//, '').replace(/^\//, '') : undefined;
+  let themeFile: string | undefined;
+  if (firstMasterPath) {
+    const mrels = flat.parse((await readStr(firstMasterPath.replace(/([^/]+)\.xml$/, '_rels/$1.xml.rels'))) ?? '');
+    const t = arr(mrels?.['Relationships']?.['Relationship']).map((r: any) => String(r['@_Target'])).find((t: string) => /theme\d+\.xml$/.test(t));
+    if (t && zip.file('ppt/' + t.replace(/^\.\.\//, ''))) themeFile = 'ppt/' + t.replace(/^\.\.\//, '');
+  }
+  themeFile ??= zip.file('ppt/theme/theme1.xml') ? 'ppt/theme/theme1.xml' : Object.keys(zip.files).find((f) => /ppt\/theme\/theme\d+\.xml$/.test(f));
   const themeRoot = themeFile ? { 'p:_root': ordered.parse((await readStr(themeFile)) ?? '') } : undefined;
   const themeEl = odeep(themeRoot, 'a:themeElements');
   const scheme = resolveScheme(ochild(themeEl, 'a:clrScheme'));
@@ -1167,6 +1550,8 @@ export async function parsePptx(path: string, opts: { placeholders?: boolean } =
   };
 
   const slides: ImpSlide[] = [];
+  const usedLayouts: ImpLayout[] = [];
+  let brandTx: Inherit['txStyles'] | undefined;
   const deckNonGoogle = new Set<string>();
   let slideNo = 0;
 
@@ -1237,7 +1622,7 @@ export async function parsePptx(path: string, opts: { placeholders?: boolean } =
           color: ictx, major: fontMajor, minor: fontMinor,
           inherit: { ph, txStyles, decorations: [] },
           resolveMedia: mkResolve(rels), mediaPathFor: mkMediaPathFor(rels), markUnplaced,
-          nonGoogle: new Set(), fieldText, warnings, skipPlaceholders: true,
+          nonGoogle: new Set(), fieldText, warnings, skipPlaceholders: true, vector: opts.vector,
         });
         const decorations: ImpShape[] = [];
         const showMaster = oattr(odeep(layoutRoot, 'p:sldLayout'), 'showMasterSp');
@@ -1246,6 +1631,36 @@ export async function parsePptx(path: string, opts: { placeholders?: boolean } =
         if (lTree) walkTree(lTree, IDENTITY, decoCtx(layoutRels), decorations);
 
         inheritCache[layoutNorm] = { ph, txStyles, background: layoutBg ?? masterBg, decorations };
+        if (!brandTx) brandTx = txStyles;
+        // The layout as a reusable template: its name + own placeholder boxes (master boxes
+        // fill in where the layout leaves geometry out).
+        const placeholders: ImpLayout['placeholders'] = [];
+        for (const n of [...ochildren(odeep(layoutRoot, 'p:spTree'), 'p:sp'), ...ochildren(odeep(layoutRoot, 'p:spTree'), 'p:pic')]) {
+          const p = odeep(ochild(n, 'p:nvSpPr') ?? ochild(n, 'p:nvPicPr'), 'p:ph');
+          if (!p) continue;
+          const type = oattr(p, 'type') ?? 'body';
+          const idx = oattr(p, 'idx') ?? '';
+          const info = ph[`${type}#${idx}`] ?? ph[type];
+          if (!info?.box) continue;
+          // run look: placeholder's own defaults over the master text style for its role
+          const run = mergeRunDefaults(txStyles[rolePh(type)]?.[0], info.run) ?? {};
+          placeholders.push({
+            type, idx, box: info.box, valign: info.valign, size: run.size, font: run.font,
+            weight: run.weight ?? (run.bold ? 700 : undefined), color: run.color, align: run.align,
+          });
+        }
+        const masterPh: Record<string, PhInfo> = {};
+        indexPlaceholders(odeep(masterRoot, 'p:spTree'), ictx, fontMajor, fontMinor, masterPh);
+        usedLayouts.push({
+          key: layoutNorm,
+          name: oattr(odeep(layoutRoot, 'p:cSld'), 'name') ?? '',
+          placeholders,
+          masterBody: masterPh['body']?.box,
+          masterTitle: masterPh['title']?.box,
+          type: oattr(odeep(layoutRoot, 'p:sldLayout'), 'type'),
+          background: layoutBg ?? masterBg,
+          decorations,
+        });
         (inheritCache[layoutNorm] as any).__clrMap = masterColorMap;
         (inheritCache[layoutNorm] as any).__scheme = masterScheme;
       }
@@ -1268,6 +1683,29 @@ export async function parsePptx(path: string, opts: { placeholders?: boolean } =
     const spTree = odeep(cSld, 'p:spTree');
     if (!spTree) continue;
 
+    // SmartArt drawings: frame r:dm -> data part -> dsp:dataModelExt relId -> drawing part.
+    const diagrams: Record<string, ONode> = {};
+    for (const gf of oall(spTree, 'p:graphicFrame')) {
+      const dmId = oattr(odeep(gf, 'dgm:relIds'), 'r:dm');
+      const dataTarget = dmId ? slideRels[dmId] : undefined;
+      if (!dmId || !dataTarget) continue;
+      const dataRoot = await parseOrdered('ppt/' + dataTarget.replace(/^\.\.\//, ''));
+      const drawRel = oattr(odeep(dataRoot, 'dsp:dataModelExt'), 'relId');
+      const drawTarget = drawRel ? slideRels[drawRel] : undefined;
+      const drawRoot = drawTarget ? await parseOrdered('ppt/' + drawTarget.replace(/^\.\.\//, '')) : undefined;
+      const tree = odeep(drawRoot, 'dsp:spTree');
+      if (tree) diagrams[dmId] = dspToP(tree);
+    }
+
+    const charts: Record<string, ONode> = {};
+    for (const gf of oall(spTree, 'p:graphicFrame')) {
+      const rid = oattr(odeep(gf, 'c:chart'), 'r:id');
+      const target = rid ? slideRels[rid] : undefined;
+      if (!rid || !target) continue;
+      const root = await parseOrdered('ppt/' + target.replace(/^\.\.\//, ''));
+      if (root) charts[rid] = root;
+    }
+
     const nonGoogle = new Set<string>();
     const slideFieldText = (type: string | undefined, cached: string): string => {
       if (type && /^slidenum/i.test(type)) return cached || String(slideNo);
@@ -1284,9 +1722,14 @@ export async function parsePptx(path: string, opts: { placeholders?: boolean } =
       nonGoogle,
       fieldText: slideFieldText,
       warnings,
+      vector: opts.vector,
+      diagrams,
+      charts,
     };
     // Layout/master design shapes paint behind the slide's own content.
-    const shapes: ImpShape[] = inherit.decorations.map((d) => ({ ...d }));
+    // A slide-number field in a master/layout text box shows the master's cached text ("‹Nr.›");
+    // PowerPoint paints the slide's own number there.
+    const shapes: ImpShape[] = inherit.decorations.map((d) => withSlideNumber(d, slideNo));
     walkTree(spTree, IDENTITY, walk, shapes);
 
     // Empty picture placeholders: a layout/master can carry `<p:ph type="pic"/>` with no
@@ -1341,7 +1784,7 @@ export async function parsePptx(path: string, opts: { placeholders?: boolean } =
     }
 
     for (const f of nonGoogle) deckNonGoogle.add(f);
-    slides.push({ shapes, notes, background: slideBg });
+    slides.push({ shapes, notes, background: slideBg, layout: layoutNorm });
   }
 
   // assets: EVERY media file under ppt/media/*, not only what a shape placed. Anything not
@@ -1375,14 +1818,59 @@ export async function parsePptx(path: string, opts: { placeholders?: boolean } =
 
   const palette: Record<string, string> = { ...scheme };
 
+  // Brand accents: saturated solid fills by how often they're used (slides + design layer once).
+  const counts = new Map<string, number>();
+  const tally = (c: string | undefined) => {
+    if (!c || !/^#[0-9a-f]{6}$/i.test(c) || !saturated(c)) return;
+    const k = c.toUpperCase();
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  };
+  const svgFill = (svg: string | undefined) => svg?.match(/fill="(#[0-9a-fA-F]{6})"/)?.[1];
+  for (const sl of slides) for (const sh of sl.shapes) tally(sh.kind === 'svg' ? svgFill(sh.svg) : sh.fill);
+  const accents = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([c]) => c);
+  const brand: ImpBrand = {
+    headingFont: brandTx?.title[0]?.font,
+    bodyFont: brandTx?.body[0]?.font,
+    heading: brandTx?.title[0]?.color,
+    text: brandTx?.body[0]?.color,
+    titleSize: brandTx?.title[0]?.size,
+    bodySize: brandTx?.body[0]?.size,
+    accents,
+  };
+
   return {
     canvas,
     theme: { palette, fontMajor, fontMinor, nonGoogleFonts: [...deckNonGoogle] },
     slides,
+    layouts: usedLayouts,
+    embeddedFonts: arr(presFlat?.['p:presentation']?.['p:embeddedFontLst']?.['p:embeddedFont'])
+      .map((e: any) => String(e?.['p:font']?.['@_typeface'] ?? ''))
+      .filter(Boolean),
+    brand,
     assets,
     skippedAssets,
     warnings,
   };
+}
+
+/** Copy a design shape for one slide, with every slide-number field set to that slide's number. */
+function withSlideNumber(d: ImpShape, slideNo: number): ImpShape {
+  const hasNum = d.paras?.some((p) => p.runs.some((r) => r.field?.startsWith('slidenum')));
+  if (!hasNum) return { ...d };
+  return {
+    ...d,
+    paras: d.paras!.map((p) => ({
+      ...p,
+      runs: p.runs.map((r) => (r.field?.startsWith('slidenum') ? { ...r, text: String(slideNo) } : r)),
+    })),
+  };
+}
+
+/** A brand-like colour: clearly saturated and neither near-white nor near-black. */
+function saturated(hex: string): boolean {
+  const [r, g, b] = hexToRgb(hex);
+  const [, s, l] = rgbToHsl(r, g, b);
+  return s >= 0.35 && l >= 0.12 && l <= 0.88;
 }
 
 export { isGoogleFont, mergeRuns };
