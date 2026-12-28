@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from 'node:fs';
 import { test, expect } from 'vitest';
 import { parseDeck } from '../src/parser/parse.js';
 import { compile } from '../src/compiler/compile.js';
@@ -54,4 +55,14 @@ test('region markers still work normally outside fences', () => {
   const src = HEAD + ':: title ::\nHi\n:: body ::\nThere';
   const regs = parseDeck(src).slides[0].regions;
   expect(regs.map((r) => r.name).sort()).toEqual(['body', 'title']);
+});
+
+// bun 1.3.5 breaks a regex literal that holds a raw NUL, and only in the compiled engine (every code
+// block showed as "slfence0" in 1.3.0). Write `\x00` as text. scripts/check-engine.mjs tests the binary.
+test('no source file holds a raw NUL character', () => {
+  const src = new URL('../src/', import.meta.url);
+  const bad = readdirSync(src, { recursive: true, encoding: 'utf8' })
+    .filter((f) => f.endsWith('.ts'))
+    .filter((f) => readFileSync(new URL(f.replaceAll('\\', '/'), src)).includes(0));
+  expect(bad).toEqual([]);
 });

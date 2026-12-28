@@ -1,6 +1,6 @@
 {
   "name": "@aivorynet/slaide",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "An AI-authorable slide language with beautiful web + PDF output",
   "type": "module",
   "license": "Apache-2.0",
@@ -38,7 +38,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "build:engine": "bun build src/engine-entry.ts --compile --external playwright --external playwright-core --external chromium-bidi --outfile viewer/vendor/slaide-engine",
+    "build:engine": "bun build src/engine-entry.ts --compile --external playwright --external playwright-core --external chromium-bidi --outfile viewer/vendor/slaide-engine && node scripts/check-engine.mjs viewer/vendor/slaide-engine",
     "build:viewer": "npm run build:engine && cargo build --release --manifest-path viewer/Cargo.toml",
     "dev": "tsx src/cli.ts",
     "slaide": "tsx src/cli.ts",

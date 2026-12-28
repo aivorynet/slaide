@@ -15,7 +15,9 @@
 #     install registry legitimately names Claude Code / Codex / Gemini as install targets.
 set -euo pipefail
 
-ROOT="${1:-.}"
+# rg resolves the path globs below against the working directory, so scan from inside the root.
+cd "${1:-.}"
+ROOT=.
 
 EDIT_PATTERN='__SLAIDE_EDITOR__|__slaideInsertImage|EDITOR_JS|EDIT_CSS|loadEditor|\bRegionPatch\b|applyPatches|patchDeckFile|\bdata-dirty\b|\bsl-editing\b|\bsl-placing\b|\bsl-cf-|insert-region|\bcontenteditable="|aivory-guard|jenni brehm'
 BRAND_PATTERN='claude\.ai|Claude-Session'

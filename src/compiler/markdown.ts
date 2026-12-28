@@ -327,7 +327,7 @@ function maskFences(src: string): { masked: string; fences: string[] } {
     } else {
       buf.push(line);
       if (line.trimStart().startsWith(fence)) {
-        out.push(` slfence${fences.length} `);
+        out.push(`\x00slfence${fences.length}\x00`);
         fences.push(buf.join('\n'));
         buf = null;
       }
@@ -337,7 +337,7 @@ function maskFences(src: string): { masked: string; fences: string[] } {
   return { masked: out.join('\n'), fences };
 }
 function unmaskFences(src: string, fences: string[]): string {
-  return src.replace(/ slfence(\d+) /g, (_m, i) => fences[Number(i)] ?? '');
+  return src.replace(/\x00slfence(\d+)\x00/g, (_m, i) => fences[Number(i)] ?? '');
 }
 
 // A build sigil, optionally naming an entrance effect and options:

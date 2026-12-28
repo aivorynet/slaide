@@ -6,6 +6,14 @@ All notable changes to slaide are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-28
+
+### Fixed
+
+- **Code blocks show their text again in the Windows app.** Every code block showed as "slfence0",
+  "slfence1", ... with broken characters, because the engine build broke the internal placeholder.
+  Each engine build now exports a deck with code blocks and stops if the text is wrong.
+
 ## [1.3.0] - 2026-12-21
 
 ### Added
