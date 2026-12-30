@@ -6,8 +6,8 @@
 // The vitest suite runs the TypeScript under node, so it cannot see what `bun build --compile`
 // does to the code. In 1.3.0 bun 1.3.5 broke a regex literal that held a raw NUL character, and
 // every code block showed as "slfence0". `build:engine` runs this after every compile.
-import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,6 +54,14 @@ try {
   if (html.includes('\ufffd')) problems.push('a broken character (U+FFFD) is in the output');
   for (const text of ['stages:\n\n  - build-marker &lt;x&gt; &amp; $HOME', ':: second-marker ::']) {
     if (!html.includes(text)) problems.push(`the code text is missing: ${JSON.stringify(text)}`);
+  }
+  // bun on Windows throws EEXIST when it makes an existing OneDrive folder again, and then no deck
+  // there can be saved. The target is a folder, so the engine must fail later and writes nothing.
+  const cloud = process.platform === 'win32' && process.env.OneDrive;
+  const target = cloud && existsSync(cloud) && readdirSync(cloud, { withFileTypes: true }).find((d) => d.isDirectory());
+  if (target) {
+    const r = spawnSync(engine, ['pack', deck, '--out', join(cloud, target.name)], { encoding: 'utf8' });
+    if (/EEXIST.*mkdir/.test(r.stderr)) problems.push(`cannot save to OneDrive: ${r.stderr.trim()}`);
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });

@@ -2,7 +2,7 @@ import { test, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { packDeck, unpackDeck, openDeck, isSlaidec, SLAIDEC_FORMAT } from '../src/container.js';
+import { packDeck, unpackDeck, openDeck, repackContainer, isSlaidec, SLAIDEC_FORMAT } from '../src/container.js';
 import { compileSource } from '../src/index.js';
 
 const MASTER = `schema: slaide/1
@@ -131,4 +131,22 @@ test('loud failure: folder with no deck', async () => {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'readme.txt'), 'nothing here', 'utf8');
   await expect(openDeck(dir)).rejects.toThrow(/No \.slaide deck/i);
+});
+
+test('a failed repack drops the edit from the cache, so the next open shows the file', async () => {
+  const file = join(root, 'rollback.slaidec');
+  await packDeck(folder, file, { force: true });
+  const opened = await openDeck(file);
+  const before = readFileSync(opened.deckFile, 'utf8');
+  writeFileSync(opened.deckFile, before + '\nunsaved', 'utf8');
+  const notAFolder = join(folder, 'deck.slaide');
+  await expect(repackContainer(opened.container!.extractDir, join(notAFolder, 'x.slaidec'))).rejects.toThrow();
+  expect(readFileSync((await openDeck(file)).deckFile, 'utf8')).toBe(before);
+});
+
+test('pack creates missing parent folders', async () => {
+  const out = join(root, 'new', 'deep', 'deck.slaidec');
+  await packDeck(folder, out);
+  await packDeck(folder, out, { force: true });
+  expect(isSlaidec(out)).toBe(true);
 });

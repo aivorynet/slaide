@@ -6,6 +6,21 @@ All notable changes to slaide are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-30
+
+### Added
+
+- Desktop viewer (editing): delete, duplicate and move slides in the strip at the bottom. Drag a slide to move it.
+  Press Delete to remove the current slide when nothing on it is selected.
+- Desktop viewer: Present and F5 use the screen that you chose last in the Present menu.
+
+### Fixed
+
+- **The Windows app saves decks in OneDrive folders again.** Each save in an affected folder, for example the
+  Desktop, stopped with "EEXIST: file already exists, mkdir". Each engine build now checks this too.
+- A slide change that cannot be saved no longer stays in the temporary copy of the deck.
+- Desktop viewer: the second screen showed the outlines of the editable fields during a presentation.
+
 ## [1.3.1] - 2026-12-28
 
 ### Fixed

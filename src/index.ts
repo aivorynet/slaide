@@ -255,7 +255,7 @@ export { optimizeExportHtml, optimizeImageBuffers, chartHash, injectBakedCharts 
 export type { ImageOpts, ChartCache } from './optimize/export-optimize.js';
 export { listThemes, getSpec, getThemeSchema } from './assets.js';
 export { importDeck } from './import/index.js';
-export { openDeck, packDeck, unpackDeck, repackContainer, isSlaidec } from './container.js';
+export { openDeck, packDeck, unpackDeck, repackContainer, isSlaidec, ensureDir } from './container.js';
 // Master (theme) YAML (de)serialization — the canonical read/write path for *.slaide.yaml,
 // shared by the importer and the editor's master write-back.
 export { serializeMaster, parseMaster, MASTER_SCHEMA_HEADER } from './master-io.js';

@@ -32,6 +32,21 @@ import yaml from 'js-yaml';
 
 export const SLAIDEC_FORMAT = 'slaidec/1';
 
+/**
+ * Create a folder and its parents. Only calls mkdir for a folder that is missing: bun on Windows
+ * throws EEXIST for an existing OneDrive folder, although `recursive` is set.
+ */
+export function ensureDir(dir: string): void {
+  if (existsSync(dir) && statSync(dir).isDirectory()) return;
+  const parent = dirname(dir);
+  if (parent !== dir) ensureDir(parent);
+  try {
+    mkdirSync(dir);
+  } catch (e) {
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) throw e; // another process can create it first
+  }
+}
+
 /** Minimal manifest at the archive root; names the entry deck. No timestamp (determinism). */
 interface SlaidecManifest {
   format: string;
@@ -262,7 +277,7 @@ export async function packDeck(
   }
 
   const buf = await zipEntries(entries);
-  mkdirSync(dirname(resolve(outPath)), { recursive: true });
+  ensureDir(dirname(resolve(outPath)));
   writeFileSync(outPath, buf);
   return { out: outPath, bytes: buf.length, files: entries.size, entryDeck: entryName };
 }
@@ -283,9 +298,18 @@ export async function unpackDeck(slaidecPath: string, outDir: string, opts: { fo
   return { outDir, files: files.length, entryDeck: findEntryDeck(outDir) };
 }
 
-/** Re-zip a (possibly edited) extraction back into its `.slaidec` (used after viewer edits). */
+/**
+ * Re-zip a (possibly edited) extraction back into its `.slaidec` (used after viewer edits).
+ * If that fails, the extraction holds an edit that the file does not. Drop its marker, so the next
+ * openDeck reads the file again; otherwise a repeated slide move or copy stacks up in the cache.
+ */
 export async function repackContainer(extractDir: string, slaidecPath: string): Promise<void> {
-  await packDeck(extractDir, slaidecPath, { force: true });
+  try {
+    await packDeck(extractDir, slaidecPath, { force: true });
+  } catch (e) {
+    rmSync(extractDir + '.src', { force: true });
+    throw e;
+  }
 }
 
 /** Low-level: extract every entry of a `.slaidec` into `dir`. Returns written archive paths. */
@@ -296,12 +320,12 @@ async function extractTo(slaidecPath: string, dir: string): Promise<string[]> {
   } catch (e) {
     throw new Error(`Not a valid .slaidec (corrupt or not a ZIP): ${slaidecPath} — ${(e as Error).message}`);
   }
-  mkdirSync(dir, { recursive: true });
+  ensureDir(dir);
   const written: string[] = [];
   for (const [name, entry] of Object.entries(zip.files)) {
     if (entry.dir) continue;
     const dest = join(dir, name);
-    mkdirSync(dirname(dest), { recursive: true });
+    ensureDir(dirname(dest));
     writeFileSync(dest, await entry.async('nodebuffer'));
     written.push(name);
   }

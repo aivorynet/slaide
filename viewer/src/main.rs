@@ -68,6 +68,8 @@ enum UserEvent {
     // Editing (functional only with the licensed Pro engine, which honors `--editable`
     // and the `edit` command; with the OSS engine these never fire — no Edit button).
     SaveEdits(String),
+    // Delete / move / duplicate one slide: JSON {edits, op, show}. The unsaved edits are saved first.
+    SlideOp(String),
     InsertImageDialog,
     InsertImageFile(PathBuf),
     // Persist a viewer-chrome preference change (toolbar pinned / slides panel shown).
@@ -112,13 +114,16 @@ struct ViewerPrefs {
     /// `navigator.language`, so a German Windows is German on first run without anyone choosing.
     #[serde(default)]
     lang: Option<String>,
+    /// The display picked in the Present menu (its name in `display_names`), so F5 uses it again.
+    #[serde(default)]
+    present_screen: Option<String>,
 }
 fn yes() -> bool {
     true
 }
 impl Default for ViewerPrefs {
     fn default() -> Self {
-        ViewerPrefs { toolbar_pinned: true, slides_visible: true, theme: Theme::Light, lang: None }
+        ViewerPrefs { toolbar_pinned: true, slides_visible: true, theme: Theme::Light, lang: None, present_screen: None }
     }
 }
 fn prefs_path() -> Option<PathBuf> {
@@ -408,6 +413,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 "auth:logout" => Some(UserEvent::AuthLogout),
                 b if b.starts_with("open-url:") => Some(UserEvent::OpenUrl(b["open-url:".len()..].to_string())),
                 b if b.starts_with("save:") => Some(UserEvent::SaveEdits(b["save:".len()..].to_string())),
+                b if b.starts_with("slide-op:") => Some(UserEvent::SlideOp(b["slide-op:".len()..].to_string())),
                 b if b.starts_with("prefs:") => Some(UserEvent::SavePrefs(b["prefs:".len()..].to_string())),
                 _ => None,
             };
@@ -616,6 +622,13 @@ fn run(args: Vec<String>) -> Result<()> {
                         ));
                     }
                 }
+                // The chosen display is the one this window is on: present in this window. A second
+                // window on the same display would hide behind it when the focus comes back.
+                UserEvent::PresentOn(i) if audience.is_none() && !presenting
+                    && window.available_monitors().nth(i) == window.current_monitor() =>
+                {
+                    let _ = dialog_proxy.send_event(UserEvent::TogglePresent);
+                }
                 UserEvent::PresentOn(i) => {
                     // Present on a CHOSEN display: open a borderless-fullscreen "audience" window there
                     // (a clean, host-driven mirror) and leave the main window showing the deck — so the
@@ -709,6 +722,24 @@ fn run(args: Vec<String>) -> Result<()> {
                 UserEvent::SaveEdits(json) => match save_edits(&engine, &deck, &json) {
                     Ok(_) => reload(&engine, &deck, &webview, &window, &state, present, &mut serve_proc),
                     Err(e) => msg("Save failed", &e.to_string()),
+                },
+                // Change the slides of the deck, then reload every window on the slide that `show` names.
+                UserEvent::SlideOp(json) => match slide_op(&engine, &deck, &json) {
+                    Ok(show) => {
+                        cur_slide = show;
+                        // The runtime reads the slide from the URL hash when the page loads.
+                        let hash = format!("history.replaceState(null,'','#{}');", show + 1);
+                        let _ = webview.evaluate_script(&hash);
+                        reload(&engine, &deck, &webview, &window, &state, present, &mut serve_proc);
+                        // The projector follows by slide index, so it needs the new deck too.
+                        if let Some((_, av)) = &audience {
+                            let _ = av.evaluate_script(&format!("{hash}location.reload();"));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = webview.evaluate_script("window.__slvSlideOpFailed&&window.__slvSlideOpFailed();");
+                        msg("The slide was not changed", &e.to_string());
+                    }
                 },
                 // Editor asked to insert a picture: pick a file, copy into assets/, hand the
                 // deck-relative path back to the editor to place it.
@@ -1156,6 +1187,23 @@ fn save_edits(engine: &Path, deck: &Path, patches_json: &str) -> Result<()> {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(())
+}
+
+/// Apply one whole-slide change from the ribbon's strip and return the slide to show after it. The
+/// unsaved edits go first, in their own engine run: they name slides by their index BEFORE the change,
+/// and the engine does not mix region edits with a move. A failed save stops here, so the page keeps
+/// the edits.
+fn slide_op(engine: &Path, deck: &Path, json: &str) -> Result<usize> {
+    let v: serde_json::Value = serde_json::from_str(json)?;
+    let op = &v["op"];
+    if !matches!(op["op"].as_str(), Some("delete-slide" | "move-slide" | "duplicate-slide")) {
+        bail!("unknown slide action");
+    }
+    if v["edits"].as_array().is_some_and(|e| !e.is_empty()) {
+        save_edits(engine, deck, &v["edits"].to_string())?;
+    }
+    save_edits(engine, deck, &serde_json::json!([op]).to_string())?;
+    Ok(v["show"].as_u64().unwrap_or(0) as usize)
 }
 
 /// Run the engine's interactive `auth <login|logout>`. `login` opens the system browser for the

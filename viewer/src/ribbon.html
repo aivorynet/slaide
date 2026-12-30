@@ -217,6 +217,36 @@ body.slv-bstrip-on #slv-bstrip{ display:flex; }
 .slv-bthumb:hover .slv-bthumb-frame{ border-color:var(--slv-active); }
 .slv-bthumb-active .slv-bthumb-frame{ border-color:var(--slv-accent); box-shadow:0 0 0 2px var(--slv-accent); }
 .slv-bthumb-n{ font-size:11px; font-weight:600; color:var(--slv-dim); }
+/* Slide actions on the desktop strip: delete, duplicate, drag to a new position. Scoped to #slv-bstrip,
+   because the hosted editor shares .slv-bthumb and brings its own controls. They sit on the thumb and not
+   in the frame: the frame turns pointer events off for everything inside it. */
+#slv-bstrip .slv-bthumb{ position:relative; transition:transform .12s cubic-bezier(.2,.7,.3,1), opacity .12s; }
+#slv-bstrip .slv-bthumb:focus-visible .slv-bthumb-frame{ border-color:var(--slv-accent); }
+#slv-bstrip.slv-bact .slv-bthumb{ cursor:grab; touch-action:pan-x; }
+.slv-bact-btn{ position:absolute; top:4px; width:20px; height:20px; z-index:2; display:none; align-items:center;
+  justify-content:center; border-radius:50%; background:rgba(0,0,0,.65); color:#fff; font-size:14px; line-height:1; cursor:pointer; }
+.slv-bact-del{ right:4px; }
+.slv-bact-dup{ left:4px; }
+.slv-bact-btn svg{ width:12px; height:12px; }
+.slv-bthumb:hover .slv-bact-btn, .slv-bthumb:focus-visible .slv-bact-btn{ display:flex; }
+.slv-bact-del:hover{ background:#C9403B; }
+.slv-bact-dup:hover{ background:var(--slv-accent); }
+body.slv-bdrag, body.slv-bdrag #slv-bstrip .slv-bthumb{ cursor:grabbing; user-select:none; -webkit-user-select:none; }
+#slv-bstrip .slv-bthumb.slv-bdragging{ opacity:.4; }
+body.slv-bdrag .slv-bact-btn{ display:none !important; }
+#slv-bstrip.slv-bbusy #slv-bstrip-list{ pointer-events:none; opacity:.45; }
+#slv-ask{ position:fixed; inset:0; z-index:2147483647; display:flex; align-items:center; justify-content:center;
+  background:rgba(10,10,14,.45); font:14px/1.45 system-ui,sans-serif; }
+#slv-ask > div{ width:340px; max-width:calc(100vw - 32px); box-sizing:border-box; padding:20px; border-radius:12px;
+  background:#fff; color:#23262E; box-shadow:0 18px 50px -12px rgba(0,0,0,.5); }
+html[data-slv-theme="dark"] #slv-ask > div{ background:#1d2130; color:#e7e9f2; }
+#slv-ask b{ display:block; font-size:16px; margin-bottom:6px; }
+#slv-ask p{ margin:0 0 16px; }
+#slv-ask footer{ display:flex; justify-content:flex-end; gap:8px; }
+#slv-ask button{ font:inherit; font-weight:600; padding:7px 14px; border-radius:8px; border:1px solid rgba(128,128,140,.45);
+  background:transparent; color:inherit; cursor:pointer; }
+#slv-ask button:focus-visible{ outline:2px solid var(--slv-accent,#3b7dd8); outline-offset:2px; }
+#slv-ask .slv-ask-go{ background:#C9403B; border-color:#C9403B; color:#fff; }
 
 /* ---- AI chat panel (left drawer, hosted tier) --------------------------- */
 #slv-chat{
@@ -720,11 +750,20 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
       web: false,
       loadPrefs:    function(){ return window.__SLV_PREFS__ || {}; },
       savePrefs:    function(p){ ipcSend('prefs:' + JSON.stringify(p)); },
-      present:      function(){ ipcSend('present'); },
+      // Present / F5 go to the screen that was picked in the Present menu, as long as it is connected.
+      // 'present' alone is this window's own screen, and also the message that stops the show.
+      present:      function(){
+        var i = (window.__SLV_MONITORS__ || []).indexOf(presentScreen);
+        var showing = window.__slvHasAudience || document.body.classList.contains('slv-presenting');
+        ipcSend(i >= 0 && !showing ? 'present:' + i : 'present');
+      },
       open:         function(){ ipcSend('open'); },
       reload:       function(){ ipcSend('reload'); },
       requestImage: function(){ ipcSend('insert-image'); },
       saveEdits:    function(edits){ ipcSend('save:' + JSON.stringify(edits)); },
+      // One whole-slide change (delete / move / duplicate). The unsaved edits travel with it: Rust
+      // saves them first and stops when that fails, so a slide action never loses typed text.
+      slideOp:      function(edits, op, show){ ipcSend('slide-op:' + JSON.stringify({ edits: edits, op: op, show: show })); },
       exportAs:     function(kind){ ipcSend(kind); }
     };
   }
@@ -878,6 +917,10 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
     }
   }
 
+  // A window that only shows the presentation (the projector, or the presenter view). It gets the same
+  // editable render as the main window, but it must never enter edit mode.
+  var IS_SHOW_WINDOW = /[?&]slvview=(present|presenter)([&#]|$)/.test(location.search);
+
   // Hosted web audience window: opened via window.open(...&slvview=present...) by openAudience()
   // below. runtime.ts's AM_AUDIENCE detects the same query param and adds body.slv-presenting
   // (hiding all chrome via CSS); here we only need HOST.present() to mean "stop presenting" —
@@ -1002,6 +1045,7 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
   // Loaded/persisted through the host adapter: native viewer → window.__SLV_PREFS__ + IPC;
   // web editor → localStorage. Both default ON when absent (plain web build / first run).
   var PREFS = HOST.loadPrefs();
+  var presentScreen = PREFS.present_screen || null;        // display name, as in __SLV_MONITORS__
   // Animation pane on/off (Animations tab). Set by initAnim's setPaneOn — declared here (not
   // inside initAnim) so savePrefs, defined before it, can read the current value.
   var animPaneOn = false;
@@ -1025,6 +1069,7 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
       slides_visible: q('#slv-thumbs').classList.contains('slv-open'),
       theme: curTheme(),
       lang: langPref,
+      present_screen: presentScreen,
       anim_pane_on: animPaneOn
     });
   }
@@ -1208,6 +1253,7 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
   // host: native → IPC OS-window fullscreen, web → the Fullscreen API. HOST.present() toggles, so
   // we only fire it when the live state differs from what the runtime asked for.
   window.__slvPresentHook = function(on){
+    if(on && window.__slvHasAudience) return;               // F5 during a show on the second screen: keep it
     if(!!on !== document.body.classList.contains('slv-presenting')) HOST.present();
   };
 
@@ -1230,10 +1276,16 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
     if(canPresenter && !CAN_HOST_AUDIENCE) addPresenterItem();
     if(mons.length >= 2){
       if(canPresenter){ var dv = document.createElement('div'); dv.className = 'slv-menu-div'; menu.appendChild(dv); }
+      var marks = [];
       mons.forEach(function(name, i){
         var it = document.createElement('button'); it.className = 'slv-item'; it.setAttribute('role','menuitem');
-        it.textContent = (i===0 ? '● ' : '○ ') + name;
-        it.addEventListener('click', function(){ menu.classList.remove('slv-open'); ipcSend('present:' + i); });
+        function mark(){ it.textContent = ((mons.indexOf(presentScreen) >= 0 ? name === presentScreen : i === 0) ? '● ' : '○ ') + name; }
+        mark(); marks.push(mark);
+        it.addEventListener('click', function(){
+          menu.classList.remove('slv-open');
+          presentScreen = name; marks.forEach(function(f){ f(); }); savePrefs();
+          ipcSend('present:' + i);
+        });
         menu.appendChild(it);
       });
     }
@@ -1565,11 +1617,138 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
       var n = document.createElement('span'); n.className = 'slv-bthumb-n'; n.textContent = String(i+1);
       frame.appendChild(n);
       btn.appendChild(frame);
-      btn.addEventListener('click', function(){ var s = S(); if(s) s.show(i); });
+      btn.addEventListener('click', function(){ var s = S(); if(s) s.show(i); btn.focus({ preventScroll:true }); });
+      if(CAN_SLIDE_OPS) addSlideActions(btn, i, slides.length);
       list.appendChild(btn);
     });
+    q('#slv-bstrip').classList.toggle('slv-bact', CAN_SLIDE_OPS);
     bstripBuilt = true; bstripDirty = false;
   }
+
+  // ---- whole-slide actions (desktop, Pro) -----------------------------------
+  // The engine owns the change ('delete-slide' / 'move-slide' / 'duplicate-slide' in patch.ts); this
+  // only names the slide. Rust writes the file, renders the deck again and reloads this page.
+  var CAN_SLIDE_OPS = EDITABLE && !IS_SHOW_WINDOW && typeof HOST.slideOp === 'function';
+  var slideBusy = false;
+  function setSlideBusy(on){
+    slideBusy = on;
+    q('#slv-bstrip').classList.toggle('slv-bbusy', on);
+    q('#slv-bstrip-bar').classList.toggle('slv-active', on);
+  }
+  window.__slvSlideOpFailed = function(){ setSlideBusy(false); };   // Rust: nothing was changed
+  function runSlideOp(op, show){
+    if(slideBusy) return;
+    var s = S(); if(!s) return;
+    setSlideBusy(true);
+    HOST.slideOp(s.collectEdits ? s.collectEdits() : [], op, show);
+  }
+  function slideCount(){ var s = S(); return s ? s.count : 0; }
+  function deleteSlide(i){
+    if(slideBusy || slideCount() < 2) return;               // a deck keeps at least one slide
+    askDelete(i, function(){ runSlideOp({ op:'delete-slide', slide:i }, Math.min(i, slideCount() - 2)); });
+  }
+  function moveSlide(from, to){ if(to !== from) runSlideOp({ op:'move-slide', slide:from, toSlide:to }, to); }
+  function duplicateSlide(i){ runSlideOp({ op:'duplicate-slide', slide:i, afterSlide:i }, i + 1); }
+  // In the page and not window.confirm(): the macOS webview does not show script dialogs.
+  function askDelete(i, go){
+    if(q('#slv-ask')) return;
+    var back = document.activeElement;
+    var ask = document.createElement('div'); ask.id = 'slv-ask';
+    ask.setAttribute('role', 'alertdialog'); ask.setAttribute('aria-modal', 'true'); ask.setAttribute('aria-labelledby', 'slv-ask-t');
+    ask.innerHTML = '<div><b id="slv-ask-t"></b><p>The file changes now. You cannot undo this.</p>'
+      + '<footer><button type="button" class="slv-ask-no">Cancel</button><button type="button" class="slv-ask-go">Delete</button></footer></div>';
+    ask.querySelector('b').textContent = 'Delete slide ' + (i+1) + '?';
+    var no = ask.querySelector('.slv-ask-no'), yes = ask.querySelector('.slv-ask-go');
+    function close(){ document.removeEventListener('keydown', keys, true); ask.remove(); if(back && back.focus) back.focus({ preventScroll:true }); }
+    // Capture phase: the deck and the editor listen for the same keys on the document.
+    function keys(e){
+      e.stopPropagation();
+      if(e.key === 'Escape'){ e.preventDefault(); close(); }
+      else if(e.key === 'Tab'){ e.preventDefault(); (document.activeElement === no ? yes : no).focus(); }
+      else if(e.key !== 'Enter' && e.key !== ' ') e.preventDefault();
+    }
+    document.addEventListener('keydown', keys, true);
+    no.addEventListener('click', close);
+    yes.addEventListener('click', function(){ close(); go(); });
+    ask.addEventListener('pointerdown', function(e){ if(e.target === ask) close(); });
+    document.body.appendChild(ask);
+    no.focus();
+  }
+  function addSlideActions(btn, i, n){
+    function control(cls, label, html, run){
+      var c = document.createElement('span'); c.className = 'slv-bact-btn ' + cls; c.title = label;
+      c.setAttribute('role', 'button'); c.setAttribute('aria-label', label); c.innerHTML = html;
+      c.addEventListener('click', function(e){ e.stopPropagation(); run(i); });
+      btn.appendChild(c);
+    }
+    control('slv-bact-dup', 'Duplicate slide', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></svg>', duplicateSlide);
+    if(n > 1) control('slv-bact-del', 'Delete slide', '&times;', deleteSlide);
+    // stopPropagation: with an element still selected on the slide, the editor would delete that element.
+    btn.addEventListener('keydown', function(e){
+      if(e.key !== 'Delete' && e.key !== 'Backspace') return;
+      e.preventDefault(); e.stopPropagation(); deleteSlide(i);
+    });
+    if(n > 1) btn.addEventListener('pointerdown', function(e){ beginSlideDrag(e, btn, i); });
+  }
+  // Drag to reorder, with pointer events (the native drag does not start on these scaled clones). Below
+  // 6 px it stays a click. The tile centres are read once, before the first shift: the open gap is a
+  // transform, so a live measure would read its own shift.
+  function beginSlideDrag(ev, btn, from){
+    if(ev.button !== 0 || !ev.isPrimary || slideBusy) return;
+    if(ev.target.closest && ev.target.closest('.slv-bact-btn')) return;
+    var list = q('#slv-bstrip-list'), tiles = Array.prototype.slice.call(list.children), active = false;
+    var left = list.getBoundingClientRect().left;
+    var centres = tiles.map(function(t){ var r = t.getBoundingClientRect(); return r.left + r.width/2 - left + list.scrollLeft; });
+    var step = centres[1] - centres[0], x0 = ev.clientX, y0 = ev.clientY, lastX = x0, timer = 0;
+    function gapAt(x){ x = x - left + list.scrollLeft; for(var k = 0; k < centres.length; k++) if(x < centres[k]) return k; return centres.length; }
+    function mark(){
+      var g = gapAt(lastX);
+      tiles.forEach(function(t, k){ t.style.transform = (k !== from && k >= g) ? 'translateX(' + step + 'px)' : ''; });
+    }
+    // A long deck does not fit: near an end of the strip, scroll it.
+    function edge(){
+      var r = list.getBoundingClientRect(), d = lastX < r.left + 50 ? -12 : (lastX > r.right - 50 ? 12 : 0);
+      if(d){ list.scrollLeft += d; mark(); }
+    }
+    function move(e){
+      if(e.pointerId !== ev.pointerId) return;
+      lastX = e.clientX;
+      if(!active){
+        if(Math.abs(e.clientX - x0) < 6 && Math.abs(e.clientY - y0) < 6) return;
+        active = true; btn.classList.add('slv-bdragging'); body.classList.add('slv-bdrag');
+        timer = setInterval(edge, 16);
+      }
+      e.preventDefault(); mark();
+    }
+    function stop(){
+      clearInterval(timer);
+      btn.removeEventListener('pointermove', move); btn.removeEventListener('pointerup', end); btn.removeEventListener('pointercancel', stop);
+      document.removeEventListener('keydown', esc, true);
+      btn.classList.remove('slv-bdragging'); body.classList.remove('slv-bdrag');
+      tiles.forEach(function(t){ t.style.transform = ''; });
+    }
+    function esc(e){ if(e.key === 'Escape' && active){ e.preventDefault(); e.stopPropagation(); swallow(); stop(); } }
+    // The pointerup of a drag also fires a click, which would open the slide.
+    function swallow(){
+      function no(c){ c.stopPropagation(); c.preventDefault(); }
+      window.addEventListener('click', no, { capture:true, once:true });
+      window.addEventListener('pointerup', function(){ setTimeout(function(){ window.removeEventListener('click', no, true); }, 0); }, { once:true });
+    }
+    function end(e){
+      if(e.pointerId !== ev.pointerId) return;
+      var was = active, g = gapAt(e.clientX);
+      if(was) swallow();
+      stop();
+      if(was) moveSlide(from, g > from ? g - 1 : g);        // the gap counts the dragged slide, the target index does not
+    }
+    try{ btn.setPointerCapture(ev.pointerId); }catch(_){}
+    btn.addEventListener('pointermove', move); btn.addEventListener('pointerup', end); btn.addEventListener('pointercancel', stop);
+    document.addEventListener('keydown', esc, true);
+  }
+  // Delete on the slide itself with nothing selected: the editor names the slide, the host removes it.
+  if(CAN_SLIDE_OPS) document.addEventListener('slv-delete-slide', function(e){
+    if(e.detail && typeof e.detail.slide === 'number') deleteSlide(e.detail.slide);
+  }, {signal:signal});
   function highlightBstrip(idx){
     var list = q('#slv-bstrip-list'); if(!list) return;
     Array.prototype.forEach.call(list.children, function(el, i){ el.classList.toggle('slv-bthumb-active', i === idx); });
@@ -1659,6 +1838,7 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
     });
     function setEdit(on){
       var s = S(); if(!s || !s.edit) return;
+      if(on && IS_SHOW_WINDOW) return;                     // the projector showed the field outlines
       s.edit(on);
       if(on && s.__editor){ s.__editor.requestImage = function(){ HOST.requestImage(); }; }
       if(!on) setMode(false);                             // leaving edit mode also closes the theme panel
@@ -1867,7 +2047,7 @@ body.sl-studio-on #slv-band{ max-height:0 !important; opacity:0; padding:0 12px;
     })();
     // Editing is the default mode in the editor build: enter it once the deck is ready.
     // (Esc is left to the editor for deselect; toggle edit off with the Edit button.)
-    (function enterEdit(){ var s = S(); if(s && s.edit){ if(!editing()) setEdit(true); } else setTimeout(enterEdit, 30); })();
+    if(!IS_SHOW_WINDOW) (function enterEdit(){ var s = S(); if(s && s.edit){ if(!editing()) setEdit(true); } else setTimeout(enterEdit, 30); })();
   }
 
   // ---- init ---------------------------------------------------------------
